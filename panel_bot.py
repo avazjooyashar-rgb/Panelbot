@@ -59,6 +59,31 @@ if "created" not in [c[1] for c in q("PRAGMA table_info(orders)")[0]]:
     q("ALTER TABLE orders ADD COLUMN created TEXT")
 
 
+q("CREATE TABLE IF NOT EXISTS servers(id INTEGER PRIMARY KEY, url TEXT, user TEXT, password TEXT)")
+for table in ("panels", "orders"):
+    if "server_id" not in [c[1] for c in q(f"PRAGMA table_info({table})")[0]]:
+        q(f"ALTER TABLE {table} ADD COLUMN server_id INTEGER")
+old = dict(q("SELECT key, value FROM settings WHERE key IN ('url','user','password')")[0])
+if len(old) == 3:
+    sid = q("INSERT INTO servers(url,user,password) VALUES(?,?,?)",
+            (old["url"], old["user"], old["password"]))[1]
+    q("UPDATE panels SET server_id=?", (sid,))
+    q("UPDATE orders SET server_id=?", (sid,))
+    q("DELETE FROM settings WHERE key IN ('url','user','password')")
+
+
+def server(sid):
+    return one("SELECT url, user, password FROM servers WHERE id=?", (sid,))
+
+
+def host(url):
+    return url.split("//", 1)[-1]
+
+
+def size(gb):
+    return f"{gb // 1000} ترا" if gb >= 1000 and gb % 1000 == 0 else f"{gb} گیگ"
+
+
 def setting(key, default=""):
     row = one("SELECT value FROM settings WHERE key=?", (key,))
     return row[0] if row else default
@@ -96,19 +121,20 @@ def login(url, user, password):
     return {"Authorization": f"Bearer {r.json()['access_token']}"}
 
 
-def api(method, path, **kwargs):
-    url = setting("url")
-    if not url:
+def api(sid, method, path, **kwargs):
+    row = server(sid)
+    if not row:
         raise RuntimeError("پنل وصل نیست.")
-    headers = login(url, setting("user"), setting("password"))
+    url, user, password = row
+    headers = login(url, user, password)
     r = requests.request(method, url + path, headers=headers, timeout=20, **kwargs)
     if not r.ok:
         raise RuntimeError(f"{r.status_code}: {r.text[:300]}")
     return r.json()
 
 
-def get_roles():
-    data = api("GET", "/api/admin-roles/simple")
+def get_roles(sid):
+    data = api(sid, "GET", "/api/admin-roles/simple")
     roles = data if isinstance(data, list) else data["roles"]
     return [x for x in roles
             if x["id"] != 1 and x["name"].lower() not in ("owner", "administrator")]
@@ -121,16 +147,16 @@ def make_password():
     return "".join(chars)
 
 
-def create_admin(username, role_id, gb):
+def create_admin(sid, username, role_id, gb):
     password = make_password()
-    api("POST", "/api/admin", json={"username": username, "password": password,
+    api(sid, "POST", "/api/admin", json={"username": username, "password": password,
                                     "role_id": role_id, "data_limit": gb * GB})
     return password
 
 
-def usage_text(username):
+def usage_text(sid, username):
     try:
-        data = api("GET", "/api/admins", params={"username": username})
+        data = api(sid, "GET", "/api/admins", params={"username": username})
         admins = data if isinstance(data, list) else data["admins"]
         a = next(x for x in admins if x["username"] == username)
         used = a["used_traffic"] / GB
@@ -140,13 +166,13 @@ def usage_text(username):
         return "📊 مصرف: در دسترس نیست"
 
 
-def connection_status():
-    url = setting("url")
-    if not url:
-        return "🔴 هیچ پنلی وصل نیست."
-    text = f"🌐 {html.escape(url)}\n👤 <code>{html.escape(setting('user'))}</code>\n"
+def connection_status(sid):
+    row = server(sid)
+    if not row:
+        return "🔴 این اتصال وجود ندارد."
+    text = f"🌐 {html.escape(row[0])}\n👤 <code>{html.escape(row[1])}</code>\n"
     try:
-        me = api("GET", "/api/admin")
+        me = api(sid, "GET", "/api/admin")
     except Exception as e:
         return text + f"\n🔴 اتصال برقرار نیست:\n{html.escape(str(e))}"
     role = me.get("role") or {}
@@ -226,16 +252,17 @@ def order_list(cid, where, args, key):
 
 
 def order_detail(cid, oid, owner=None):
-    row = one("""SELECT o.user_id, o.username, o.gb, o.price, o.created, p.name, u.name
+    row = one("""SELECT o.user_id, o.username, o.gb, o.price, o.created, p.name, u.name, o.server_id
                  FROM orders o LEFT JOIN panels p ON p.id=o.panel_id
                  LEFT JOIN users u ON u.id=o.user_id
                  WHERE o.id=? AND o.status='done'""", (oid,))
     if not row or (owner and row[0] != owner):
         return
-    uid, username, gb, price, created, panel, name = row
+    uid, username, gb, price, created, panel, name, sid = row
+    url = (server(sid) or ("-",))[0]
     text = (f"🧾 سفارش #{oid}\n📦 {html.escape(panel or 'حذف شده')} - {gb} گیگ\n"
-            f"👤 <code>{username}</code>\n🌐 {html.escape(setting('url'))}/dashboard/\n"
-            f"💰 {price:,} تومان\n📅 {created or '-'}\n{usage_text(username)}")
+            f"👤 <code>{username}</code>\n🌐 {html.escape(url)}/dashboard/\n"
+            f"💰 {price:,} تومان\n📅 {created or '-'}\n{usage_text(sid, username)}")
     if not owner:
         text += f"\n\nخریدار: {html.escape(name or '-')} (<code>{uid}</code>)"
     bot.send_message(cid, text)
@@ -243,9 +270,15 @@ def order_detail(cid, oid, owner=None):
 
 # ---------- خرید ----------
 def show_plans(cid, pid):
+    panel = one("SELECT per_gb FROM panels WHERE id=?", (pid,))
+    if not panel:
+        return
     rows = q("SELECT id, gb, price FROM plans WHERE panel_id=? ORDER BY gb", (pid,))[0]
-    buttons = [(f"💎 {gb} گیگ ┃ {price:,} تومان", f"b:{i}") for i, gb, price in rows]
-    buttons.append(("✏️ مقدار دلخواه", f"c:{pid}"))
+    buttons = [(f"💎 {size(gb)} ┃ {price:,} تومان", f"b:{i}") for i, gb, price in rows]
+    if panel[0] > 0:
+        buttons.append(("✏️ حجم دلخواه", f"c:{pid}"))
+    if not buttons:
+        return bot.send_message(cid, "هنوز پلنی برای این پنل ثبت نشده.")
     bot.send_message(cid, "حجم رو انتخاب کن:", reply_markup=kb(*buttons))
 
 
@@ -264,32 +297,32 @@ def custom_gb(m, pid):
     except (ValueError, AssertionError):
         return ask(m.chat.id, "فقط عدد بفرست (گیگ).", custom_gb, pid)
     row = one("SELECT per_gb FROM panels WHERE id=?", (pid,))
-    if row:
+    if row and row[0] > 0:
         invoice(m.chat.id, m.from_user.id, pid, gb, gb * row[0])
 
 
 def pay(cid, uid, oid):
-    row = one("""SELECT o.gb, o.price, p.role_id FROM orders o JOIN panels p ON p.id=o.panel_id
+    row = one("""SELECT o.gb, o.price, p.role_id, p.server_id FROM orders o JOIN panels p ON p.id=o.panel_id
                  WHERE o.id=? AND o.user_id=?""", (oid, uid))
     # قفل سفارش: دو بار زدن، دو پنل نمی‌سازد
     if not row or not q("UPDATE orders SET status='processing' WHERE id=? AND status='new'", (oid,))[2]:
         return
-    gb, price, role_id = row
+    gb, price, role_id, sid = row
     if not q("UPDATE users SET balance=balance-? WHERE id=? AND balance>=?", (price, uid, price))[2]:
         q("UPDATE orders SET status='new' WHERE id=?", (oid,))
         return bot.send_message(cid, "موجودی کافی نیست. اول کیف پول را شارژ کن.",
                                 reply_markup=kb(("➕ افزایش موجودی", "top")))
     username = "rs" + secrets.token_hex(4)
     try:
-        password = create_admin(username, role_id, gb)
+        password = create_admin(sid, username, role_id, gb)
     except Exception as e:
         q("UPDATE users SET balance=balance+? WHERE id=?", (price, uid))
         q("UPDATE orders SET status='failed' WHERE id=?", (oid,))
         bot.send_message(ADMIN_ID, f"خطا در ساخت {username} (سفارش #{oid}):\n{html.escape(str(e))}")
         return bot.send_message(cid, "ساخت پنل انجام نشد و مبلغ به کیف پولت برگشت.")
-    q("UPDATE orders SET status='done', username=?, created=? WHERE id=?",
-      (username, datetime.now().strftime("%Y-%m-%d %H:%M"), oid))
-    bot.send_message(cid, f"✅ پنل شما ساخته شد\n\n🌐 {html.escape(setting('url'))}/dashboard/\n"
+    q("UPDATE orders SET status='done', username=?, created=?, server_id=? WHERE id=?",
+      (username, datetime.now().strftime("%Y-%m-%d %H:%M"), sid, oid))
+    bot.send_message(cid, f"✅ پنل شما ساخته شد\n\n🌐 {html.escape(server(sid)[0])}/dashboard/\n"
                           f"👤 <code>{username}</code>\n🔑 <code>{password}</code>\n📦 {gb} گیگ\n\n"
                           "رمز را همین حالا ذخیره کن.")
     bot.send_message(ADMIN_ID, f"💰 فروش جدید: #{oid} - {gb} گیگ - {price:,} تومان")
@@ -406,44 +439,87 @@ def conn_pass(m, url, user):
         login(url, user, m.text)
     except Exception as e:
         return bot.send_message(m.chat.id, f"❌ وصل نشد:\n{html.escape(str(e))}")
-    for key, value in (("url", url), ("user", user), ("password", m.text)):
-        set_setting(key, value)
+    row = one("SELECT id FROM servers WHERE url=? AND user=?", (url, user))
+    if row:
+        q("UPDATE servers SET password=? WHERE id=?", (m.text, row[0]))
+    else:
+        q("INSERT INTO servers(url,user,password) VALUES(?,?,?)", (url, user, m.text))
     bot.send_message(m.chat.id, "✅ پنل وصل شد.")
 
 
-def save_panel(m):
+def server_buttons(prefix):
+    rows = q("SELECT id, url, user FROM servers")[0]
+    return [(f"🌐 {host(url)} ({user})", f"{prefix}:{i}") for i, url, user in rows]
+
+
+def pick_role(cid):
     try:
-        name, per_gb = m.text.split("|")
-        name, per_gb = name.strip(), number(per_gb)
-        assert name and per_gb > 0
-        roles = get_roles()
+        roles = get_roles(pending[cid]["sid"])
         assert roles, "در پنل یک نقش محدود (مثل operator) بساز."
     except Exception as e:
-        return bot.send_message(m.chat.id, f"❌ ساخته نشد. {html.escape(str(e))}")
-    pending[m.chat.id] = (name, per_gb)
-    bot.send_message(m.chat.id, "خریدارها چه نقشی بگیرند؟",
+        return bot.send_message(cid, f"❌ دریافت نقش‌ها نشد. {html.escape(str(e))}")
+    bot.send_message(cid, "خریدارها چه نقشی بگیرند؟",
                      reply_markup=kb(*[(x["name"], f"a_role:{x['id']}") for x in roles]))
 
 
-def save_plan(m, pid):
-    try:
-        gb, price = [number(x) for x in m.text.split("|")]
-        assert gb > 0 and price > 0
-    except Exception:
-        return bot.send_message(m.chat.id, "فرمت اشتباه بود.")
+def save_name(m):
+    if not m.text or m.chat.id not in pending:
+        return bot.send_message(m.chat.id, "لغو شد.")
+    pending[m.chat.id]["name"] = m.text.strip()[:40]
+    pick_role(m.chat.id)
+
+
+def panel_screen(cid, pid):
+    row = one("SELECT name, per_gb, server_id FROM panels WHERE id=?", (pid,))
+    if not row:
+        return
+    name, per_gb, sid = row
+    plans = q("SELECT id, gb, price FROM plans WHERE panel_id=? ORDER BY gb", (pid,))[0]
+    lines = [f"• {size(g)}: {p:,} تومان" for _, g, p in plans] or ["هنوز پلنی نیست."]
+    url = (server(sid) or ("وصل نیست",))[0]
+    custom = f"هر گیگ {per_gb:,} تومان" if per_gb else "خاموش"
+    buttons = [(f"➕ {size(g)}", f"a_pl:{pid}-{g}") for g in (200, 500, 1000)]
+    buttons += [("➕ حجم دیگر", f"a_other:{pid}"), ("✏️ قیمت حجم دلخواه", f"a_pg:{pid}"),
+                ("🔌 انتخاب سرور", f"a_change:{pid}")]
+    buttons += [(f"🗑 حذف {size(g)}", f"a_dp:{i}") for i, g, _ in plans]
+    buttons.append(("❌ حذف این پنل", f"a_del:{pid}"))
+    bot.send_message(cid, f"📦 <b>{html.escape(name)}</b>\n🌐 {html.escape(url)}\n"
+                          f"✏️ حجم دلخواه: {custom}\n\n" + "\n".join(lines),
+                     reply_markup=kb(*buttons))
+
+
+def store_plan(cid, pid, gb, price):
     q("DELETE FROM plans WHERE panel_id=? AND gb=?", (pid, gb))
     q("INSERT INTO plans(panel_id,gb,price) VALUES(?,?,?)", (pid, gb, price))
-    bot.send_message(m.chat.id, "✅ ذخیره شد.")
+    panel_screen(cid, pid)
+
+
+def save_price(m, pid, gb):
+    try:
+        price = number(m.text)
+        assert price > 0
+    except (ValueError, AssertionError):
+        return ask(m.chat.id, "قیمت را فقط عدد و به تومان بفرست.", save_price, pid, gb)
+    store_plan(m.chat.id, pid, gb, price)
+
+
+def save_size(m, pid):
+    try:
+        gb = number(m.text)
+        assert 1 <= gb <= 100_000
+    except (ValueError, AssertionError):
+        return ask(m.chat.id, "حجم را فقط عدد و به گیگ بفرست.", save_size, pid)
+    ask(m.chat.id, f"قیمت {size(gb)} (تومان):", save_price, pid, gb)
 
 
 def save_per_gb(m, pid):
     try:
         price = number(m.text)
-        assert price > 0
+        assert price >= 0
     except (ValueError, AssertionError):
         return bot.send_message(m.chat.id, "عدد معتبر نبود.")
     q("UPDATE panels SET per_gb=? WHERE id=?", (price, pid))
-    bot.send_message(m.chat.id, "✅ ذخیره شد.")
+    panel_screen(m.chat.id, pid)
 
 
 def admin_click(cid, key, val):
@@ -455,37 +531,59 @@ def admin_click(cid, key, val):
     }
     if key in prompts:
         ask(cid, *prompts[key])
-    elif key in ("a_connect", "a_off"):
-        if key == "a_off":
-            q("DELETE FROM settings WHERE key IN ('url','user','password')")
-        buttons = [("🔄 تغییر اتصال" if setting("url") else "➕ اتصال پنل", "a_newconn")]
-        if setting("url"):
-            buttons += [("🔍 بررسی دوباره", "a_connect"), ("⛔ قطع اتصال", "a_off")]
-        bot.send_message(cid, connection_status(), reply_markup=kb(*buttons))
+    elif key == "a_connect":
+        bot.send_message(cid, "🔌 پنل‌های وصل‌شده:" if server_buttons("a_server")
+                         else "🔴 هیچ پنلی وصل نیست.",
+                         reply_markup=kb(*server_buttons("a_server"), ("➕ اتصال پنل", "a_newconn")))
+    elif key == "a_server":
+        bot.send_message(cid, connection_status(int(val)), reply_markup=kb(
+            ("🔍 بررسی دوباره", f"a_server:{val}"), ("⛔ قطع اتصال", f"a_off:{val}")))
+    elif key == "a_off":
+        if one("SELECT 1 FROM panels WHERE server_id=?", (int(val),)):
+            return bot.send_message(cid, "اول سرور پنل‌های فروشی که از این استفاده می‌کنند را عوض کن.")
+        q("DELETE FROM servers WHERE id=?", (int(val),))
+        bot.send_message(cid, "قطع شد.")
     elif key == "a_plans":
         rows = q("SELECT id, name FROM panels")[0]
         bot.send_message(cid, "پنل‌های فروشی:", reply_markup=kb(
-            *[(f"🛠 {n}", f"a_panel:{i}") for i, n in rows], ("➕ پنل جدید", "a_new")))
-    elif key == "a_new":
-        ask(cid, "بفرست: نام | قیمت هر گیگ\nمثال: مولتی لوکیشن مستقیم | 2000", save_panel)
-    elif key == "a_role" and cid in pending:
-        name, per_gb = pending.pop(cid)
-        q("INSERT INTO panels(name,role_id,per_gb) VALUES(?,?,?)", (name, int(val), per_gb))
-        bot.send_message(cid, "✅ ساخته شد. حالا از «پلن‌های نمایندگی» پلن اضافه کن.")
+            *[(f"🛠 {n}", f"a_panel:{i}") for i, n in rows], ("➕ پنل فروشی جدید", "a_new")))
+    elif key in ("a_new", "a_change"):
+        if not server_buttons("a_use"):
+            return bot.send_message(cid, "اول از «🔌 اتصال پنل» یک پنل وصل کن.")
+        pending[cid] = {"pid": int(val) if val else None}
+        bot.send_message(cid, "از کدام پنل استفاده کند؟", reply_markup=kb(*server_buttons("a_use")))
+    elif key == "a_use" and cid in pending:
+        pending[cid]["sid"] = int(val)
+        if pending[cid]["pid"]:
+            pick_role(cid)
+        else:
+            ask(cid, "اسم این پنل فروشی؟ (مثال: مولتی لوکیشن مستقیم)", save_name)
+    elif key == "a_role" and cid in pending and "sid" in pending[cid]:
+        data = pending.pop(cid)
+        pid = data["pid"]
+        if pid:
+            q("UPDATE panels SET server_id=?, role_id=? WHERE id=?", (data["sid"], int(val), pid))
+        else:
+            pid = q("INSERT INTO panels(name,role_id,per_gb,server_id) VALUES(?,?,0,?)",
+                    (data["name"], int(val), data["sid"]))[1]
+        panel_screen(cid, pid)
     elif key == "a_panel":
-        rows = q("SELECT gb, price FROM plans WHERE panel_id=? ORDER BY gb", (int(val),))[0]
-        text = "\n".join(f"{g} گیگ: {p:,} تومان" for g, p in rows) or "هنوز پلنی نیست."
-        bot.send_message(cid, text, reply_markup=kb(
-            ("➕ افزودن / تغییر پلن", f"a_pl:{val}"), ("💰 قیمت هر گیگ", f"a_pg:{val}"),
-            ("🗑 حذف پلن‌ها", f"a_dp:{val}"), ("❌ حذف این پنل", f"a_del:{val}")))
+        panel_screen(cid, int(val))
     elif key == "a_pl":
-        ask(cid, "بفرست: حجم | قیمت\nمثال: 300 | 500000", save_plan, int(val))
+        pid, gb = map(int, val.split("-"))
+        ask(cid, f"قیمت {size(gb)} (تومان):", save_price, pid, gb)
+    elif key == "a_other":
+        ask(cid, "چند گیگ؟", save_size, int(val))
     elif key == "a_pg":
-        ask(cid, "قیمت هر گیگ (تومان):", save_per_gb, int(val))
-    elif key in ("a_dp", "a_del"):
+        ask(cid, "قیمت هر گیگ برای حجم دلخواه (۰ = خاموش):", save_per_gb, int(val))
+    elif key == "a_dp":
+        row = one("SELECT panel_id FROM plans WHERE id=?", (int(val),))
+        if row:
+            q("DELETE FROM plans WHERE id=?", (int(val),))
+            panel_screen(cid, row[0])
+    elif key == "a_del":
         q("DELETE FROM plans WHERE panel_id=?", (int(val),))
-        if key == "a_del":
-            q("DELETE FROM panels WHERE id=?", (int(val),))
+        q("DELETE FROM panels WHERE id=?", (int(val),))
         bot.send_message(cid, "حذف شد.")
     elif key == "a_orders":
         order_list(cid, "status='done'", (), "a_order")
