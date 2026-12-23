@@ -27,12 +27,13 @@ GB = 1024 ** 3
 BUY, WALLET, MINE, SUPPORT = "🛒 خرید پنل نمایندگی", "👛 کیف پول", "📂 پنل‌های من", "🎧 پشتیبانی"
 SUPER = "👑 سوپر ادمین"
 USER_MODE = "👤 حالت کاربر"
+NEW_USER = "➕ ساخت کاربر"
 ADMIN_BUTTONS = {
     "📦 پلن‌های نمایندگی": "a_plans", "👛 کیف پول کاربران": "a_wallet",
     "🗂 پنل‌های مشتریان": "a_orders", "🎧 تنظیم پشتیبانی": "a_support",
     "💳 شماره کارت": "a_card", "🔌 اتصال پنل": "a_connect",
 }
-MENU = {BUY, WALLET, MINE, SUPPORT, SUPER, USER_MODE, *ADMIN_BUTTONS}
+MENU = {NEW_USER, BUY, WALLET, MINE, SUPPORT, SUPER, USER_MODE, *ADMIN_BUTTONS}
 bot = telebot.TeleBot(BOT_TOKEN, parse_mode="HTML")
 pending = {}  # پنل در حال ساخت
 
@@ -240,6 +241,7 @@ def connection_status(sid):
 def main_menu(uid):
     m = ReplyKeyboardMarkup(resize_keyboard=True, row_width=2)
     m.add(BUY)
+    m.add(NEW_USER)
     m.add(WALLET, MINE)
     m.add(SUPPORT)
     if uid == ADMIN_ID:
@@ -269,6 +271,8 @@ def on_menu(m):
     delete(cid, m.message_id)
     if text == BUY:
         buy_menu(cid)
+    elif text == NEW_USER:
+        pick_panel(cid, uid)
     elif text == WALLET:
         wallet_menu(cid, uid)
     elif text == MINE:
@@ -541,7 +545,7 @@ def panel_screen(cid, pid):
     custom = f"هر گیگ {per_gb:,} تومان" if per_gb else "خاموش"
     buttons = [(f"➕ {size(g)}", f"a_pl:{pid}-{g}") for g in (200, 500, 1000)]
     buttons += [("➕ حجم دیگر", f"a_other:{pid}"), ("✏️ قیمت حجم دلخواه", f"a_pg:{pid}"),
-                ("🔌 انتخاب سرور", f"a_change:{pid}"), ("👥 گروه ساخت کاربر", f"a_grp:{pid}")]
+                ("🔌 انتخاب سرور", f"a_change:{pid}")]
     buttons += [(f"🗑 حذف {size(g)}", f"a_dp:{i}") for i, g, _ in plans]
     buttons.append(("❌ حذف این پنل", f"a_del:{pid}"))
     bot.send_message(cid, f"📦 <b>{html.escape(name)}</b>\n🌐 {html.escape(url)}\n"
@@ -630,19 +634,6 @@ def admin_click(cid, key, val):
         panel_screen(cid, pid)
     elif key == "a_panel":
         panel_screen(cid, int(val))
-    elif key == "a_grp":
-        row = one("SELECT server_id FROM panels WHERE id=?", (int(val),))
-        try:
-            data = api(row[0], "GET", "/api/groups/simple")
-            groups = data if isinstance(data, list) else data["groups"]
-        except Exception as e:
-            return bot.send_message(cid, f"❌ {html.escape(str(e))}")
-        bot.send_message(cid, "کاربرهای ساخته‌شده در ربات در کدام گروه باشند؟", reply_markup=kb(
-            *[(g["name"], f"a_gset:{val}-{g['id']}") for g in groups]))
-    elif key == "a_gset":
-        pid, gid = map(int, val.split("-"))
-        q("UPDATE panels SET group_id=? WHERE id=?", (gid, pid))
-        panel_screen(cid, pid)
     elif key == "a_pl":
         pid, gb = map(int, val.split("-"))
         ask(cid, f"قیمت {size(gb)} (تومان):", save_price, pid, gb)
@@ -833,10 +824,19 @@ def add_volume(cid, uid, oid, gb, price):
 wizard = {}  # (چت) -> اطلاعات کاربر در حال ساخت
 
 
+def pick_panel(cid, uid):
+    rows = q("""SELECT o.id, o.username, p.name FROM orders o LEFT JOIN panels p ON p.id=o.panel_id
+                WHERE o.user_id=? AND o.status='done' ORDER BY o.id DESC LIMIT 30""", (uid,))[0]
+    if not rows:
+        return bot.send_message(cid, "اول باید یک پنل بخری.", reply_markup=kb(HOME))
+    bot.send_message(cid, "۱ از ۴ ┃ کاربر در کدام پنل ساخته شود؟", reply_markup=kb(
+        *[(f"{name or 'پنل'} ┃ {user}", f"w_name:{i}") for i, user, name in rows], HOME))
+
+
 def ask_name(cid, oid, note=""):
     wizard[cid] = {"oid": oid}
-    ask(cid, note + "۱ از ۳ ┃ اسم کاربر را بفرست\n(حروف انگلیسی، عدد یا _ ، حداقل ۳ حرف)",
-        got_name, to=back("home", "🏠 بازگشت به منوی اصلی"))
+    ask(cid, note + "۲ از ۴ ┃ اسم کاربر را بفرست\n(حروف انگلیسی، عدد یا _ ، حداقل ۳ حرف)",
+        got_name, to=back("w_pick"))
 
 
 def got_name(m):
@@ -852,7 +852,7 @@ def got_name(m):
 
 def ask_gb(cid, note=""):
     data = wizard[cid]
-    ask(cid, note + "۲ از ۳ ┃ حجم را به گیگ بفرست (مثال: 30)", got_gb, to=back(f"w_name:{data['oid']}"))
+    ask(cid, note + "۳ از ۴ ┃ حجم را به گیگ بفرست (مثال: 30)", got_gb, to=back(f"w_name:{data['oid']}"))
 
 
 def got_gb(m):
@@ -870,7 +870,7 @@ def got_gb(m):
 
 def ask_days(cid, note=""):
     data = wizard[cid]
-    ask(cid, note + "۳ از ۳ ┃ مدت را به روز بفرست (مثال: 30)", got_days, to=back(f"w_gb:{data['oid']}"))
+    ask(cid, note + "۴ از ۴ ┃ مدت را به روز بفرست (مثال: 30)", got_days, to=back(f"w_gb:{data['oid']}"))
 
 
 def got_days(m):
@@ -893,18 +893,16 @@ def make_user(cid, uid, days):
     oid, name, gb = data["oid"], data["name"], data["gb"]
     panel = back(f"mine:{oid}", "🔙 بازگشت به پنل")
     try:
-        row = one("SELECT group_id FROM panels WHERE id=?", (o["pid"],))
-        if not row or not row[0]:
-            return bot.send_message(cid, "ساخت کاربر برای این پنل هنوز فعال نشده. به پشتیبانی پیام بده.",
-                                    reply_markup=kb(panel))
         a = admin_info(o["sid"], o["user"])
         limit = a.get("data_limit")
         if a.get("status") != "active" or (limit and gb * GB > limit - a["used_traffic"]):
             return bot.send_message(cid, "حجم پنل کافی نیست یا پنل غیرفعال است.",
                                     reply_markup=kb(back(f"w_gb:{oid}"), panel))
+        data_groups = api(o["sid"], "GET", "/api/groups/simple")
+        groups = data_groups if isinstance(data_groups, list) else data_groups["groups"]
         try:
             user = api(o["sid"], "POST", "/api/user", json={
-                "username": name, "data_limit": gb * GB, "group_ids": [row[0]], "status": "active",
+                "username": name, "data_limit": gb * GB, "group_ids": [g["id"] for g in groups], "status": "active",
                 "expire": (datetime.now(timezone.utc) + timedelta(days=days)).isoformat()})
         except RuntimeError as e:
             if str(e).startswith("409"):
@@ -1042,8 +1040,12 @@ def on_click(c):
         wallet_menu(cid, uid)
     elif key == "list":
         order_list(cid, "status='done' AND user_id=?", (uid,), "mine")
+    elif key == "w_pick":
+        wizard.pop(cid, None)
+        pick_panel(cid, uid)
     elif key == "w_name":
-        ask_name(cid, int(val))
+        if my_order(int(val), uid):
+            ask_name(cid, int(val))
     elif key == "w_gb" and cid in wizard and "name" in wizard[cid]:
         ask_gb(cid)
     elif key.startswith("a_"):
