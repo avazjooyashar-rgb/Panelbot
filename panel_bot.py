@@ -18,6 +18,13 @@ GB = 1024 ** 3
 
 BUY, WALLET, MINE, SUPPORT = "🛒 خرید پنل نمایندگی", "👛 کیف پول", "📂 پنل‌های من", "🎧 پشتیبانی"
 SUPER = "👑 سوپر ادمین"
+USER_MODE = "👤 حالت کاربر"
+ADMIN_BUTTONS = {
+    "📦 پلن‌های نمایندگی": "a_plans", "👛 کیف پول کاربران": "a_wallet",
+    "🗂 پنل‌های مشتریان": "a_orders", "🎧 تنظیم پشتیبانی": "a_support",
+    "💳 شماره کارت": "a_card", "🔌 اتصال پنل": "a_connect",
+}
+MENU = {BUY, WALLET, MINE, SUPPORT, SUPER, USER_MODE, *ADMIN_BUTTONS}
 bot = telebot.TeleBot(BOT_TOKEN, parse_mode="HTML")
 pending = {}  # پنل در حال ساخت
 
@@ -151,7 +158,7 @@ def ask(chat_id, text, handler, *args):
 
 def step(m, handler, args):
     # اگر وسط کار دکمه منو یا /start زده شد، همان اجرا شود
-    if m.text and (m.text.startswith("/") or m.text in (BUY, WALLET, MINE, SUPPORT, SUPER)):
+    if m.text and (m.text.startswith("/") or m.text in MENU):
         return on_menu(m)
     handler(m, *args)
 
@@ -180,6 +187,11 @@ def on_menu(m):
         bot.send_message(cid, "برای ارتباط با پشتیبانی بزن:", reply_markup=markup)
     elif text == SUPER and uid == ADMIN_ID:
         admin_menu(cid)
+    elif text in ADMIN_BUTTONS and uid == ADMIN_ID:
+        bot.clear_step_handler_by_chat_id(cid)
+        admin_click(cid, ADMIN_BUTTONS[text], "")
+    elif text == USER_MODE:
+        bot.send_message(cid, "حالت کاربر 👤", reply_markup=main_menu(uid))
     else:
         bot.send_message(cid, "سلام 👋 از منو انتخاب کن:", reply_markup=main_menu(uid))
 
@@ -306,10 +318,14 @@ def review(tid, approve):
 
 # ---------- سوپر ادمین ----------
 def admin_menu(cid):
-    bot.send_message(cid, "👑 مدیریت:", reply_markup=kb(
-        ("📦 پلن‌های نمایندگی", "a_plans"), ("👛 کیف پول کاربران", "a_wallet"),
-        ("🗂 پنل‌های مشتریان", "a_orders"), ("🎧 تنظیم پشتیبانی", "a_support"),
-        ("💳 شماره کارت", "a_card"), ("🔌 اتصال پنل", "a_connect")))
+    m = ReplyKeyboardMarkup(resize_keyboard=True, row_width=2)
+    buttons = list(ADMIN_BUTTONS)
+    m.add(buttons[0])
+    m.add(*buttons[1:3])
+    m.add(*buttons[3:5])
+    m.add(buttons[5])
+    m.add(USER_MODE)
+    bot.send_message(cid, "👑 پنل مدیریت:", reply_markup=m)
 
 
 def wallet_user(m):
