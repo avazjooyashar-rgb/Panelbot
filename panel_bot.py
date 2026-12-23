@@ -28,13 +28,15 @@ BUY, WALLET, MINE, SUPPORT = "🛒 خرید پنل نمایندگی", "👛 کی
 SUPER = "👑 سوپر ادمین"
 USER_MODE = "👤 حالت کاربر"
 TEST = "🧪 اکانت تست"
+HELP = "📖 راهنما"
+LINE = "━━━━━━━━━━━━━━━━━━━━"
 ADMIN_BUTTONS = {
     "📦 پلن‌های نمایندگی": "a_plans", "👛 کیف پول کاربران": "a_wallet",
     "🗂 پنل‌های مشتریان": "a_orders", "🎧 تنظیم پشتیبانی": "a_support",
     "💳 شماره کارت": "a_card", "🔌 اتصال پنل": "a_connect",
     "🧪 مدیریت اکانت تست": "a_tests",
 }
-MENU = {TEST, BUY, WALLET, MINE, SUPPORT, SUPER, USER_MODE, *ADMIN_BUTTONS}
+MENU = {HELP, TEST, BUY, WALLET, MINE, SUPPORT, SUPER, USER_MODE, *ADMIN_BUTTONS}
 bot = telebot.TeleBot(BOT_TOKEN, parse_mode="HTML")
 pending = {}  # پنل در حال ساخت
 
@@ -135,6 +137,10 @@ def size(gb):
     return f"{gb // 1000} ترا" if gb >= 1000 and gb % 1000 == 0 else f"{gb} گیگ"
 
 
+q("CREATE TABLE IF NOT EXISTS history(id INTEGER PRIMARY KEY, user_id INTEGER,"
+  " amount INTEGER, title TEXT, created TEXT)")
+
+
 def setting(key, default=""):
     row = one("SELECT value FROM settings WHERE key=?", (key,))
     return row[0] if row else default
@@ -154,10 +160,34 @@ def balance(uid):
     return row[0] if row else 0
 
 
+def style_of(data):
+    if data.startswith(("pay:", "m_pay:", "top", "m_vol:", "a_ok:")):
+        return "success"
+    if data.startswith(("m_del", "m_off:", "a_no:", "a_del:", "a_off:")):
+        return "danger"
+    if data.startswith(("p:", "b:", "c:", "mine:", "amt:", "t:", "m_new:", "w_name:")):
+        return "primary"
+    return None
+
+
 def kb(*buttons):
     m = InlineKeyboardMarkup(row_width=1)
-    m.add(*[Btn(text, callback_data=data) for text, data in buttons])
+    items = []
+    for text, data in buttons:
+        style = style_of(data)
+        items.append(Btn(text, callback_data=data, **({"style": style} if style else {})))
+    m.add(*items)
     return m
+
+
+def card(title, body=""):
+    # خط جداکننده پیام را پهن می‌کند تا دکمه‌ها هم بزرگ شوند
+    return f"<b>{title}</b>\n{LINE}\n" + (f"{body}\n{LINE}" if body else "")
+
+
+def record(uid, amount, title):
+    q("INSERT INTO history(user_id,amount,title,created) VALUES(?,?,?,?)",
+      (uid, amount, title, datetime.now().strftime("%m-%d %H:%M")))
 
 
 def number(text):
@@ -242,9 +272,9 @@ def connection_status(sid):
 def main_menu(uid):
     m = ReplyKeyboardMarkup(resize_keyboard=True, row_width=2)
     m.add(BUY)
-    m.add(TEST)
-    m.add(WALLET, MINE)
-    m.add(SUPPORT)
+    m.add(TEST, MINE)
+    m.add(WALLET)
+    m.add(HELP, SUPPORT)
     if uid == ADMIN_ID:
         m.add(SUPER)
     return m
@@ -274,6 +304,8 @@ def on_menu(m):
         buy_menu(cid)
     elif text == TEST:
         test_menu(cid)
+    elif text == HELP:
+        help_menu(cid)
     elif text == WALLET:
         wallet_menu(cid, uid)
     elif text == MINE:
@@ -299,21 +331,51 @@ def on_menu(m):
 
 def buy_menu(cid):
     rows = q("SELECT id, name FROM panels")[0]
-    bot.send_message(cid, "🌩 پنل مورد نظرت رو انتخاب کن:" if rows else "فعلاً پنلی برای فروش نیست.",
-                     reply_markup=kb(*[(n, f"p:{i}") for i, n in rows], HOME))
+    bot.send_message(cid, card("🛒 خرید پنل نمایندگی",
+                               "⚡ تحویل آنی یوزر و رمز\n👥 ساخت کاربر داخل همین ربات\n\n"
+                               "👇 پنل مورد نظرت را انتخاب کن" if rows else "فعلاً پنلی برای فروش نیست."),
+                     reply_markup=kb(*[(f"🌩 {n}", f"p:{i}") for i, n in rows], HOME))
 
 
 def wallet_menu(cid, uid):
-    bot.send_message(cid, f"👛 موجودی: <b>{balance(uid):,}</b> تومان\n🆔 <code>{uid}</code>",
-                     reply_markup=kb(("➕ افزایش موجودی", "top"), HOME))
+    count = one("SELECT COUNT(*) FROM orders WHERE user_id=? AND status='done'", (uid,))[0]
+    bot.send_message(cid, card("👛 کیف پول من",
+                               f"💰 موجودی: <b>{balance(uid):,}</b> تومان\n"
+                               f"📂 پنل‌های فعال: {count}\n🆔 شناسه: <code>{uid}</code>"),
+                     reply_markup=kb(("➕ افزایش موجودی", "top"), ("📜 تاریخچه تراکنش‌ها", "hist"), HOME))
+
+
+def history_menu(cid, uid):
+    rows = q("SELECT amount, title, created FROM history WHERE user_id=? ORDER BY id DESC LIMIT 10",
+             (uid,))[0]
+    lines = [f"{'🟢' if a > 0 else '🔴'} <b>{a:+,}</b> ┃ {t}\n      <i>{d}</i>" for a, t, d in rows]
+    bot.send_message(cid, card("📜 ۱۰ تراکنش آخر", "\n".join(lines) or "هنوز تراکنشی نداری."),
+                     reply_markup=kb(back("wallet")))
+
+
+def topup_menu(cid):
+    bot.send_message(cid, card("➕ افزایش موجودی", "یکی از مبلغ‌ها را بزن یا مبلغ دلخواه بده."),
+                     reply_markup=kb(*[(f"💵 {a:,} تومان", f"amt:{a}") for a in
+                                       (100_000, 200_000, 500_000, 1_000_000)],
+                                     ("✏️ مبلغ دلخواه", "amt:0"), back("wallet")))
+
+
+def help_menu(cid):
+    bot.send_message(cid, card("📖 راهنمای ربات",
+        "1️⃣ <b>شارژ:</b> کیف پول ← افزایش موجودی ← واریز و ارسال رسید\n\n"
+        "2️⃣ <b>خرید:</b> خرید پنل نمایندگی ← انتخاب پنل و حجم ← پرداخت\n\n"
+        "3️⃣ <b>ورود:</b> پنل‌های من ← یوزر، رمز و دکمه ورود\n\n"
+        "4️⃣ <b>ساخت کاربر:</b> داخل پنل ← اسم، حجم و روز\n\n"
+        "🧪 قبل از خرید می‌توانی اکانت تست بگیری."), reply_markup=kb(HOME))
 
 
 def order_list(cid, where, args, key):
     rows = q(f"SELECT id, username, gb FROM orders WHERE {where} ORDER BY id DESC LIMIT 30", args)[0]
     if not rows:
         return bot.send_message(cid, "هنوز پنلی ثبت نشده.", reply_markup=kb(HOME))
-    bot.send_message(cid, "📂 پنل‌ها:", reply_markup=kb(
-        *[(f"{u} ┃ {gb} گیگ", f"{key}:{i}") for i, u, gb in rows], HOME))
+    bot.send_message(cid, card("📂 پنل‌های من" if key == "mine" else "🗂 پنل‌های مشتریان",
+                               f"تعداد: {len(rows)}\n👇 برای دیدن جزئیات روی پنل بزن"),
+                     reply_markup=kb(*[(f"💠 {u} ┃ {size(gb)}", f"{key}:{i}") for i, u, gb in rows], HOME))
 
 
 def order_detail(cid, oid, owner=None):
@@ -335,23 +397,23 @@ def order_detail(cid, oid, owner=None):
 
 # ---------- خرید ----------
 def show_plans(cid, pid):
-    panel = one("SELECT per_gb FROM panels WHERE id=?", (pid,))
+    panel = one("SELECT per_gb, name FROM panels WHERE id=?", (pid,))
     if not panel:
         return
     rows = q("SELECT id, gb, price FROM plans WHERE panel_id=? ORDER BY gb", (pid,))[0]
     buttons = [(f"💎 {size(gb)} ┃ {price:,} تومان", f"b:{i}") for i, gb, price in rows]
     if panel[0] > 0:
         buttons.append(("✏️ حجم دلخواه", f"c:{pid}"))
-    if not buttons:
-        return bot.send_message(cid, "هنوز پلنی برای این پنل ثبت نشده.", reply_markup=kb(back("buy")))
-    bot.send_message(cid, "حجم رو انتخاب کن:", reply_markup=kb(*buttons, back("buy")))
+    body = "📦 حجم مورد نظرت را انتخاب کن" if buttons else "هنوز پلنی برای این پنل ثبت نشده."
+    bot.send_message(cid, card(f"🌩 {html.escape(panel[1])}", body),
+                     reply_markup=kb(*buttons, back("buy")))
 
 
 def invoice(cid, uid, pid, gb, price):
     oid = q("INSERT INTO orders(user_id,panel_id,gb,price,status) VALUES(?,?,?,?,'new')",
             (uid, pid, gb, price))[1]
-    bot.send_message(cid, f"🧾 {gb} گیگ\nمبلغ: <b>{price:,}</b> تومان\n"
-                          f"موجودی تو: {balance(uid):,} تومان",
+    bot.send_message(cid, card("🧾 پیش‌فاکتور", f"📦 حجم: {size(gb)}\n💰 مبلغ: <b>{price:,}</b> تومان\n"
+                                                 f"👛 موجودی تو: {balance(uid):,} تومان"),
                      reply_markup=kb(("✅ پرداخت از کیف پول", f"pay:{oid}"), back(f"p:{pid}")))
 
 
@@ -377,12 +439,14 @@ def pay(cid, uid, oid):
         q("UPDATE orders SET status='new' WHERE id=?", (oid,))
         return bot.send_message(cid, "موجودی کافی نیست. اول کیف پول را شارژ کن.",
                                 reply_markup=kb(("➕ افزایش موجودی", "top"), HOME))
+    record(uid, -price, f"خرید پنل {size(gb)}")
     username = "rs" + secrets.token_hex(4)
     try:
         password = create_admin(sid, username, role_id, gb)
     except Exception as e:
         q("UPDATE users SET balance=balance+? WHERE id=?", (price, uid))
         q("UPDATE orders SET status='failed' WHERE id=?", (oid,))
+        record(uid, price, "برگشت وجه")
         notify(ADMIN_ID, f"خطا در ساخت {username} (سفارش #{oid}):\n{html.escape(str(e))}")
         return bot.send_message(cid, "ساخت پنل انجام نشد و مبلغ به کیف پولت برگشت.")
     q("UPDATE orders SET status='done', username=?, password=?, created=?, server_id=? WHERE id=?",
@@ -401,9 +465,14 @@ def topup_amount(m):
         assert 1000 <= amount <= 1_000_000_000
     except (ValueError, AssertionError):
         return ask(m.chat.id, "مبلغ را به تومان و فقط عدد بفرست (حداقل ۱٬۰۰۰).", topup_amount, to=back("wallet"))
-    card = setting("card", os.environ.get("CARD", "شماره کارت تنظیم نشده (حالت تست)"))
-    ask(m.chat.id, f"مبلغ <b>{amount:,}</b> تومان را واریز کن:\n\n{html.escape(card)}\n\n"
-                   "بعد عکس رسید را بفرست.", topup_receipt, amount, to=back("top"))
+    start_topup(m.chat.id, amount)
+
+
+def start_topup(cid, amount):
+    number_text = setting("card", os.environ.get("CARD", "شماره کارت تنظیم نشده (حالت تست)"))
+    ask(cid, card("💳 واریز", f"💰 مبلغ: <b>{amount:,}</b> تومان\n\n{html.escape(number_text)}\n\n"
+                             "📸 بعد از واریز، عکس رسید را بفرست."),
+        topup_receipt, amount, to=back("top"))
 
 
 def topup_receipt(m, amount):
@@ -431,6 +500,8 @@ def review(tid, approve):
                 con.execute("UPDATE users SET balance=balance+? WHERE id=?", (amount, uid))
     finally:
         con.close()
+    if approve:
+        record(uid, amount, "شارژ کیف پول")
     bot.send_message(uid, f"✅ کیف پولت {amount:,} تومان شارژ شد." if approve
                      else "❌ رسید شارژ تایید نشد.")
     notify(ADMIN_ID, f"شارژ #{tid} {'تایید' if approve else 'رد'} شد.")
@@ -468,6 +539,7 @@ def wallet_change(m, uid):
     if not q("UPDATE users SET balance=balance+? WHERE id=? AND balance+?>=0",
              (amount, uid, amount))[2]:
         return bot.send_message(m.chat.id, "موجودی نمی‌تواند منفی شود.")
+    record(uid, amount, "تغییر توسط مدیریت")
     bot.send_message(m.chat.id, f"✅ موجودی جدید: {balance(uid):,} تومان")
 
 
@@ -829,14 +901,14 @@ def panel_view(cid, uid, oid):
     state = {"active": "🟢 فعال", "disabled": "🔴 غیرفعال",
              "limited": "🟠 حجم تمام شده"}.get(a.get("status"), "❔ نامشخص")
     url = server(o["sid"])[0]
-    text = (f"💠 <b>{html.escape(o['name'] or 'پنل')}</b>\n"
+    text = (f"💠 <b>{html.escape(o['name'] or 'پنل')}</b>\n{LINE}\n"
             f"👤 یوزر: <code>{o['user']}</code>\n"
             + (f"🔑 رمز: <code>{html.escape(o['password'])}</code>\n" if o["password"]
                else "🔑 رمز: با «رمز جدید» ساخته و نمایش داده می‌شود\n")
             + f"📡 وضعیت: {state}\n\n"
             + (f"📊 مصرف: {used:.1f} از {limit:.0f} گیگ\n"
                f"🔋 باقی‌مانده: {max(0, limit - used):.1f} گیگ" if limit else f"📊 مصرف: {used:.1f} گیگ")
-            + f"\n\n{counts}\n📅 خرید: {o['created'] or '-'}")
+            + f"\n\n{counts}\n📅 خرید: {o['created'] or '-'}\n{LINE}")
     m = InlineKeyboardMarkup(row_width=2)
     m.add(Btn("🌐 ورود به پنل", url=f"{url}/dashboard/"))
     m.add(Btn("➕ افزایش حجم", callback_data=f"m_vol:{oid}"))
@@ -922,6 +994,7 @@ def add_volume(cid, uid, oid, gb, price):
             q("UPDATE users SET balance=balance+? WHERE id=?", (price, uid))
             raise
         q("UPDATE orders SET gb=gb+?, warned=0 WHERE id=?", (gb, oid))
+        record(uid, -price, f"افزایش حجم {size(gb)}")
     bot.send_message(cid, f"✅ {size(gb)} اضافه شد.", reply_markup=kb(back(f"mine:{oid}")))
     notify(ADMIN_ID, f"💰 افزایش حجم سفارش #{oid}: {size(gb)} - {price:,} تومان")
 
@@ -1145,7 +1218,14 @@ def on_click(c):
     elif key == "pay":
         pay(cid, uid, int(val))
     elif key == "top":
-        ask(cid, "چه مبلغی شارژ کنی؟ (تومان)", topup_amount, to=back("wallet"))
+        topup_menu(cid)
+    elif key == "hist":
+        history_menu(cid, uid)
+    elif key == "amt":
+        if int(val) >= 1000:
+            start_topup(cid, int(val))
+        else:
+            ask(cid, "چه مبلغی شارژ کنی؟ (تومان)", topup_amount, to=back("top"))
     elif key == "mine" or key.startswith("m_"):
         manage_click(cid, uid, key, val)
 
