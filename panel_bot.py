@@ -140,6 +140,27 @@ def usage_text(username):
         return "📊 مصرف: در دسترس نیست"
 
 
+def connection_status():
+    url = setting("url")
+    if not url:
+        return "🔴 هیچ پنلی وصل نیست."
+    text = f"🌐 {html.escape(url)}\n👤 <code>{html.escape(setting('user'))}</code>\n"
+    try:
+        me = api("GET", "/api/admin")
+    except Exception as e:
+        return text + f"\n🔴 اتصال برقرار نیست:\n{html.escape(str(e))}"
+    role = me.get("role") or {}
+    admins = (role.get("permissions") or {}).get("admins") or {}
+    if role.get("is_owner") or admins.get("create"):
+        can = "✅ دارد"
+    elif role:
+        can = "❌ ندارد (با این حساب نمی‌شود پنل فروخت)"
+    else:
+        can = "❔ نامشخص"
+    return (text + f"\n🟢 وصل است\n🎭 نقش: {html.escape(str(role.get('name', '-')))}"
+                   f"\n🛠 اجازه ساخت پنل: {can}")
+
+
 # ---------- منو و ورودی ----------
 def main_menu(uid):
     m = ReplyKeyboardMarkup(resize_keyboard=True, row_width=2)
@@ -430,10 +451,17 @@ def admin_click(cid, key, val):
         "a_wallet": ("آیدی عددی کاربر را بفرست:", wallet_user),
         "a_support": ("آیدی پشتیبانی را بفرست (مثال: @MySupport):", save_support),
         "a_card": ("شماره کارت و نام صاحب کارت:", save_card),
-        "a_connect": ("آدرس پنل (مثال: https://panel.example.com:8000):", conn_url),
+        "a_newconn": ("آدرس پنل (مثال: https://panel.example.com:8000):", conn_url),
     }
     if key in prompts:
         ask(cid, *prompts[key])
+    elif key in ("a_connect", "a_off"):
+        if key == "a_off":
+            q("DELETE FROM settings WHERE key IN ('url','user','password')")
+        buttons = [("🔄 تغییر اتصال" if setting("url") else "➕ اتصال پنل", "a_newconn")]
+        if setting("url"):
+            buttons += [("🔍 بررسی دوباره", "a_connect"), ("⛔ قطع اتصال", "a_off")]
+        bot.send_message(cid, connection_status(), reply_markup=kb(*buttons))
     elif key == "a_plans":
         rows = q("SELECT id, name FROM panels")[0]
         bot.send_message(cid, "پنل‌های فروشی:", reply_markup=kb(
