@@ -37,6 +37,47 @@ bot = telebot.TeleBot(BOT_TOKEN, parse_mode="HTML")
 pending = {}  # پنل در حال ساخت
 
 
+# ---------- صفحه تمیز ----------
+current = threading.local()  # چتی که الان در حال پاسخ است
+screens, keyboards = {}, {}
+notify, notify_photo = bot.send_message, bot.send_photo  # پیام‌هایی که پاک نمی‌شوند
+
+
+def delete(cid, mid):
+    try:
+        bot.delete_message(cid, mid)
+    except Exception:
+        pass
+
+
+def send(chat_id, *args, **kwargs):
+    msg = notify(chat_id, *args, **kwargs)
+    if isinstance(kwargs.get("reply_markup"), ReplyKeyboardMarkup):
+        # پیام حامل کیبورد پایین فقط وقتی کیبورد جدید می‌آید پاک می‌شود
+        if chat_id in keyboards:
+            delete(chat_id, keyboards[chat_id])
+        keyboards[chat_id] = msg.message_id
+    elif chat_id == getattr(current, "cid", None):
+        screens.setdefault(chat_id, []).append(msg.message_id)
+    return msg
+
+
+bot.send_message = send
+
+
+def clear(cid):
+    current.cid = cid
+    for mid in screens.pop(cid, []):
+        delete(cid, mid)
+
+
+def back(data, text="🔙 بازگشت"):
+    return (text, data)
+
+
+HOME = back("home", "🏠 منوی اصلی")
+
+
 # ---------- دیتابیس ----------
 def q(sql, args=()):
     con = sqlite3.connect("panel_bot.db", timeout=20)
@@ -206,8 +247,8 @@ def main_menu(uid):
     return m
 
 
-def ask(chat_id, text, handler, *args):
-    msg = bot.send_message(chat_id, text)
+def ask(chat_id, text, handler, *args, to=None):
+    msg = bot.send_message(chat_id, text, reply_markup=kb(to) if to else None)
     bot.register_next_step_handler(msg, step, handler, args)
 
 
@@ -215,30 +256,30 @@ def step(m, handler, args):
     # اگر وسط کار دکمه منو یا /start زده شد، همان اجرا شود
     if m.text and (m.text.startswith("/") or m.text in MENU):
         return on_menu(m)
+    clear(m.chat.id)
     handler(m, *args)
+    delete(m.chat.id, m.message_id)
 
 
 @bot.message_handler(func=lambda m: m.chat.type == "private")
 def on_menu(m):
     uid, cid, text = m.from_user.id, m.chat.id, m.text
     add_user(m.from_user)
+    clear(cid)
+    delete(cid, m.message_id)
     if text == BUY:
-        rows = q("SELECT id, name FROM panels")[0]
-        if not rows:
-            return bot.send_message(cid, "فعلاً پنلی برای فروش نیست.")
-        bot.send_message(cid, "🌩 پنل مورد نظرت رو انتخاب کن:",
-                         reply_markup=kb(*[(n, f"p:{i}") for i, n in rows]))
+        buy_menu(cid)
     elif text == WALLET:
-        bot.send_message(cid, f"👛 موجودی: <b>{balance(uid):,}</b> تومان\n🆔 <code>{uid}</code>",
-                         reply_markup=kb(("➕ افزایش موجودی", "top")))
+        wallet_menu(cid, uid)
     elif text == MINE:
         order_list(cid, "status='done' AND user_id=?", (uid,), "mine")
     elif text == SUPPORT:
         support = setting("support")
         if not support:
-            return bot.send_message(cid, "پشتیبانی هنوز تنظیم نشده.")
-        markup = InlineKeyboardMarkup()
-        markup.add(Btn("💬 پیام به پشتیبانی", url=f"https://t.me/{support}"))
+            return bot.send_message(cid, "پشتیبانی هنوز تنظیم نشده.", reply_markup=kb(HOME))
+        markup = InlineKeyboardMarkup(row_width=1)
+        markup.add(Btn("💬 پیام به پشتیبانی", url=f"https://t.me/{support}"),
+                   Btn(HOME[0], callback_data=HOME[1]))
         bot.send_message(cid, "برای ارتباط با پشتیبانی بزن:", reply_markup=markup)
     elif text == SUPER and uid == ADMIN_ID:
         admin_menu(cid)
@@ -251,12 +292,23 @@ def on_menu(m):
         bot.send_message(cid, "سلام 👋 از منو انتخاب کن:", reply_markup=main_menu(uid))
 
 
+def buy_menu(cid):
+    rows = q("SELECT id, name FROM panels")[0]
+    bot.send_message(cid, "🌩 پنل مورد نظرت رو انتخاب کن:" if rows else "فعلاً پنلی برای فروش نیست.",
+                     reply_markup=kb(*[(n, f"p:{i}") for i, n in rows], HOME))
+
+
+def wallet_menu(cid, uid):
+    bot.send_message(cid, f"👛 موجودی: <b>{balance(uid):,}</b> تومان\n🆔 <code>{uid}</code>",
+                     reply_markup=kb(("➕ افزایش موجودی", "top"), HOME))
+
+
 def order_list(cid, where, args, key):
     rows = q(f"SELECT id, username, gb FROM orders WHERE {where} ORDER BY id DESC LIMIT 30", args)[0]
     if not rows:
-        return bot.send_message(cid, "هنوز پنلی ثبت نشده.")
+        return bot.send_message(cid, "هنوز پنلی ثبت نشده.", reply_markup=kb(HOME))
     bot.send_message(cid, "📂 پنل‌ها:", reply_markup=kb(
-        *[(f"{u} ┃ {gb} گیگ", f"{key}:{i}") for i, u, gb in rows]))
+        *[(f"{u} ┃ {gb} گیگ", f"{key}:{i}") for i, u, gb in rows], HOME))
 
 
 def order_detail(cid, oid, owner=None):
@@ -286,8 +338,8 @@ def show_plans(cid, pid):
     if panel[0] > 0:
         buttons.append(("✏️ حجم دلخواه", f"c:{pid}"))
     if not buttons:
-        return bot.send_message(cid, "هنوز پلنی برای این پنل ثبت نشده.")
-    bot.send_message(cid, "حجم رو انتخاب کن:", reply_markup=kb(*buttons))
+        return bot.send_message(cid, "هنوز پلنی برای این پنل ثبت نشده.", reply_markup=kb(back("buy")))
+    bot.send_message(cid, "حجم رو انتخاب کن:", reply_markup=kb(*buttons, back("buy")))
 
 
 def invoice(cid, uid, pid, gb, price):
@@ -295,7 +347,7 @@ def invoice(cid, uid, pid, gb, price):
             (uid, pid, gb, price))[1]
     bot.send_message(cid, f"🧾 {gb} گیگ\nمبلغ: <b>{price:,}</b> تومان\n"
                           f"موجودی تو: {balance(uid):,} تومان",
-                     reply_markup=kb(("✅ پرداخت از کیف پول", f"pay:{oid}")))
+                     reply_markup=kb(("✅ پرداخت از کیف پول", f"pay:{oid}"), back(f"p:{pid}")))
 
 
 def custom_gb(m, pid):
@@ -303,7 +355,7 @@ def custom_gb(m, pid):
         gb = number(m.text)
         assert 1 <= gb <= 100_000
     except (ValueError, AssertionError):
-        return ask(m.chat.id, "فقط عدد بفرست (گیگ).", custom_gb, pid)
+        return ask(m.chat.id, "فقط عدد بفرست (گیگ).", custom_gb, pid, to=back(f"p:{pid}"))
     row = one("SELECT per_gb FROM panels WHERE id=?", (pid,))
     if row and row[0] > 0:
         invoice(m.chat.id, m.from_user.id, pid, gb, gb * row[0])
@@ -319,21 +371,22 @@ def pay(cid, uid, oid):
     if not q("UPDATE users SET balance=balance-? WHERE id=? AND balance>=?", (price, uid, price))[2]:
         q("UPDATE orders SET status='new' WHERE id=?", (oid,))
         return bot.send_message(cid, "موجودی کافی نیست. اول کیف پول را شارژ کن.",
-                                reply_markup=kb(("➕ افزایش موجودی", "top")))
+                                reply_markup=kb(("➕ افزایش موجودی", "top"), HOME))
     username = "rs" + secrets.token_hex(4)
     try:
         password = create_admin(sid, username, role_id, gb)
     except Exception as e:
         q("UPDATE users SET balance=balance+? WHERE id=?", (price, uid))
         q("UPDATE orders SET status='failed' WHERE id=?", (oid,))
-        bot.send_message(ADMIN_ID, f"خطا در ساخت {username} (سفارش #{oid}):\n{html.escape(str(e))}")
+        notify(ADMIN_ID, f"خطا در ساخت {username} (سفارش #{oid}):\n{html.escape(str(e))}")
         return bot.send_message(cid, "ساخت پنل انجام نشد و مبلغ به کیف پولت برگشت.")
-    q("UPDATE orders SET status='done', username=?, created=?, server_id=? WHERE id=?",
-      (username, datetime.now().strftime("%Y-%m-%d %H:%M"), sid, oid))
+    q("UPDATE orders SET status='done', username=?, password=?, created=?, server_id=? WHERE id=?",
+      (username, password, datetime.now().strftime("%Y-%m-%d %H:%M"), sid, oid))
     bot.send_message(cid, f"✅ پنل شما ساخته شد\n\n🌐 {html.escape(server(sid)[0])}/dashboard/\n"
                           f"👤 <code>{username}</code>\n🔑 <code>{password}</code>\n📦 {gb} گیگ\n\n"
-                          "رمز را همین حالا ذخیره کن.")
-    bot.send_message(ADMIN_ID, f"💰 فروش جدید: #{oid} - {gb} گیگ - {price:,} تومان")
+                          "یوزر و رمز همیشه در «پنل‌های من» هست.",
+                     reply_markup=kb(("📂 رفتن به پنل", f"mine:{oid}"), HOME))
+    notify(ADMIN_ID, f"💰 فروش جدید: #{oid} - {gb} گیگ - {price:,} تومان")
 
 
 # ---------- کیف پول ----------
@@ -342,21 +395,21 @@ def topup_amount(m):
         amount = number(m.text)
         assert 1000 <= amount <= 1_000_000_000
     except (ValueError, AssertionError):
-        return ask(m.chat.id, "مبلغ را به تومان و فقط عدد بفرست (حداقل ۱٬۰۰۰).", topup_amount)
+        return ask(m.chat.id, "مبلغ را به تومان و فقط عدد بفرست (حداقل ۱٬۰۰۰).", topup_amount, to=back("wallet"))
     card = setting("card", os.environ.get("CARD", "شماره کارت تنظیم نشده (حالت تست)"))
     ask(m.chat.id, f"مبلغ <b>{amount:,}</b> تومان را واریز کن:\n\n{html.escape(card)}\n\n"
-                   "بعد عکس رسید را بفرست.", topup_receipt, amount)
+                   "بعد عکس رسید را بفرست.", topup_receipt, amount, to=back("top"))
 
 
 def topup_receipt(m, amount):
     if not m.photo:
-        return ask(m.chat.id, "فقط عکس رسید را بفرست.", topup_receipt, amount)
+        return ask(m.chat.id, "فقط عکس رسید را بفرست.", topup_receipt, amount, to=back("top"))
     tid = q("INSERT INTO topups(user_id,amount,status) VALUES(?,?,'review')",
             (m.from_user.id, amount))[1]
-    bot.send_photo(ADMIN_ID, m.photo[-1].file_id,
+    notify_photo(ADMIN_ID, m.photo[-1].file_id,
                    caption=f"شارژ #{tid}\nکاربر: {m.from_user.id}\nمبلغ: {amount:,} تومان",
                    reply_markup=kb(("✅ تایید", f"a_ok:{tid}"), ("❌ رد", f"a_no:{tid}")))
-    bot.send_message(m.chat.id, "رسید ثبت شد، منتظر تایید باش ⏳")
+    bot.send_message(m.chat.id, "رسید ثبت شد، منتظر تایید باش ⏳", reply_markup=kb(HOME))
 
 
 def review(tid, approve):
@@ -375,7 +428,7 @@ def review(tid, approve):
         con.close()
     bot.send_message(uid, f"✅ کیف پولت {amount:,} تومان شارژ شد." if approve
                      else "❌ رسید شارژ تایید نشد.")
-    bot.send_message(ADMIN_ID, f"شارژ #{tid} {'تایید' if approve else 'رد'} شد.")
+    notify(ADMIN_ID, f"شارژ #{tid} {'تایید' if approve else 'رد'} شد.")
 
 
 # ---------- سوپر ادمین ----------
@@ -616,7 +669,7 @@ def admin_click(cid, key, val):
 
 # ---------- مدیریت پنل توسط خریدار ----------
 lock = threading.Lock()  # جلوگیری از تغییر هم‌زمان حجم
-for table, column, kind in (("panels", "group_id", "INTEGER"), ("orders", "warned", "INTEGER DEFAULT 0")):
+for table, column, kind in (("panels", "group_id", "INTEGER"), ("orders", "password", "TEXT"), ("orders", "warned", "INTEGER DEFAULT 0")):
     if column not in [c[1] for c in q(f"PRAGMA table_info({table})")[0]]:
         q(f"ALTER TABLE {table} ADD COLUMN {column} {kind}")
 
@@ -632,10 +685,10 @@ def by_name(sid, method, kind, username, suffix="", **kwargs):
 
 
 def my_order(oid, uid):
-    row = one("""SELECT o.username, o.gb, o.server_id, o.panel_id, p.name, o.created
+    row = one("""SELECT o.username, o.gb, o.server_id, o.panel_id, p.name, o.created, o.password
                  FROM orders o LEFT JOIN panels p ON p.id=o.panel_id
                  WHERE o.id=? AND o.user_id=? AND o.status='done'""", (oid, uid))
-    return row and dict(zip(("user", "gb", "sid", "pid", "name", "created"), row))
+    return row and dict(zip(("user", "gb", "sid", "pid", "name", "created", "password"), row))
 
 
 def admin_info(sid, username):
@@ -664,11 +717,6 @@ def is_online(user):
     return datetime.now(timezone.utc) - seen < timedelta(minutes=3)
 
 
-def bar(ratio):
-    full = min(10, int(ratio * 10))
-    return "▓" * full + "░" * (10 - full) + f" {ratio:.0%}"
-
-
 def panel_view(cid, uid, oid):
     o = my_order(oid, uid)
     if not o:
@@ -686,8 +734,11 @@ def panel_view(cid, uid, oid):
              "limited": "🟠 حجم تمام شده"}.get(a.get("status"), "❔ نامشخص")
     url = server(o["sid"])[0]
     text = (f"💠 <b>{html.escape(o['name'] or 'پنل')}</b>\n"
-            f"👤 <code>{o['user']}</code>\n📡 وضعیت: {state}\n\n"
-            + (f"{bar(used / limit)}\n📊 مصرف: {used:.1f} از {limit:.0f} گیگ\n"
+            f"👤 یوزر: <code>{o['user']}</code>\n"
+            + (f"🔑 رمز: <code>{html.escape(o['password'])}</code>\n" if o["password"]
+               else "🔑 رمز: با «رمز جدید» ساخته و نمایش داده می‌شود\n")
+            + f"📡 وضعیت: {state}\n\n"
+            + (f"📊 مصرف: {used:.1f} از {limit:.0f} گیگ\n"
                f"🔋 باقی‌مانده: {max(0, limit - used):.1f} گیگ" if limit else f"📊 مصرف: {used:.1f} گیگ")
             + f"\n\n{counts}\n📅 خرید: {o['created'] or '-'}")
     m = InlineKeyboardMarkup(row_width=2)
@@ -700,10 +751,11 @@ def panel_view(cid, uid, oid):
     m.add(Btn("🔑 رمز جدید", callback_data=f"m_pass:{oid}"),
           Btn("🔄 بروزرسانی", callback_data=f"mine:{oid}"))
     m.add(Btn("🗑 حذف پنل", callback_data=f"m_del:{oid}"))
+    m.add(Btn("🔙 بازگشت", callback_data="list"), Btn(HOME[0], callback_data=HOME[1]))
     bot.send_message(cid, text, reply_markup=m)
 
 
-def usage_chart(cid, o):
+def usage_chart(cid, o, oid):
     start = (datetime.now(timezone.utc) - timedelta(days=7)).isoformat()
     data = by_name(o["sid"], "GET", "admin", o["user"], "/usage",
                    params={"period": "day", "start": start})
@@ -722,11 +774,12 @@ def usage_chart(cid, o):
 
     walk(data)
     if not days:
-        return bot.send_message(cid, "هنوز مصرفی ثبت نشده.")
+        return bot.send_message(cid, "هنوز مصرفی ثبت نشده.", reply_markup=kb(back(f"mine:{oid}")))
     top = max(days.values()) or 1
     lines = [f"<code>{d[5:]} {'█' * round(v / top * 12):<12}</code> {v:.1f}G"
              for d, v in sorted(days.items())]
-    bot.send_message(cid, "📈 مصرف روزانه:\n\n" + "\n".join(lines))
+    bot.send_message(cid, "📈 مصرف روزانه:\n\n" + "\n".join(lines),
+                     reply_markup=kb(back(f"mine:{oid}")))
 
 
 def volume_menu(cid, o, oid):
@@ -736,12 +789,12 @@ def volume_menu(cid, o, oid):
     if per and per[0]:
         buttons.append(("✏️ مقدار دلخواه", f"m_custom:{oid}"))
     bot.send_message(cid, "چقدر حجم اضافه شود؟" if buttons else "فعلاً پلنی برای افزایش نیست.",
-                     reply_markup=kb(*buttons))
+                     reply_markup=kb(*buttons, back(f"mine:{oid}")))
 
 
 def confirm_volume(cid, oid, gb, price):
     bot.send_message(cid, f"➕ {size(gb)}\nمبلغ: <b>{price:,}</b> تومان",
-                     reply_markup=kb(("✅ پرداخت از کیف پول", f"m_pay:{oid}-{gb}-{price}")))
+                     reply_markup=kb(("✅ پرداخت از کیف پول", f"m_pay:{oid}-{gb}-{price}"), back(f"m_vol:{oid}")))
 
 
 def custom_volume(m, oid):
@@ -750,7 +803,7 @@ def custom_volume(m, oid):
         gb = number(m.text)
         assert 1 <= gb <= 100_000
     except (ValueError, AssertionError):
-        return ask(m.chat.id, "فقط عدد بفرست (گیگ).", custom_volume, oid)
+        return ask(m.chat.id, "فقط عدد بفرست (گیگ).", custom_volume, oid, to=back(f"m_vol:{oid}"))
     per = o and one("SELECT per_gb FROM panels WHERE id=?", (o["pid"],))
     if per and per[0]:
         confirm_volume(m.chat.id, oid, gb, gb * per[0])
@@ -773,32 +826,90 @@ def add_volume(cid, uid, oid, gb, price):
             q("UPDATE users SET balance=balance+? WHERE id=?", (price, uid))
             raise
         q("UPDATE orders SET gb=gb+?, warned=0 WHERE id=?", (gb, oid))
-    bot.send_message(cid, f"✅ {size(gb)} اضافه شد.")
-    bot.send_message(ADMIN_ID, f"💰 افزایش حجم سفارش #{oid}: {size(gb)} - {price:,} تومان")
+    bot.send_message(cid, f"✅ {size(gb)} اضافه شد.", reply_markup=kb(back(f"mine:{oid}")))
+    notify(ADMIN_ID, f"💰 افزایش حجم سفارش #{oid}: {size(gb)} - {price:,} تومان")
 
 
-def new_user(m, oid):
-    uid, cid = m.from_user.id, m.chat.id
-    o = my_order(oid, uid)
-    if not o:
+wizard = {}  # (چت) -> اطلاعات کاربر در حال ساخت
+
+
+def ask_name(cid, oid, note=""):
+    wizard[cid] = {"oid": oid}
+    ask(cid, note + "۱ از ۳ ┃ اسم کاربر را بفرست\n(حروف انگلیسی، عدد یا _ ، حداقل ۳ حرف)",
+        got_name, to=back("home", "🏠 بازگشت به منوی اصلی"))
+
+
+def got_name(m):
+    cid, name = m.chat.id, (m.text or "").strip()
+    data = wizard.get(cid)
+    if not data:
+        return
+    if not (3 <= len(name) <= 32 and name.isascii() and name.replace("_", "a").isalnum()):
+        return ask_name(cid, data["oid"], "❌ اسم معتبر نیست.\n\n")
+    data["name"] = name
+    ask_gb(cid)
+
+
+def ask_gb(cid, note=""):
+    data = wizard[cid]
+    ask(cid, note + "۲ از ۳ ┃ حجم را به گیگ بفرست (مثال: 30)", got_gb, to=back(f"w_name:{data['oid']}"))
+
+
+def got_gb(m):
+    cid = m.chat.id
+    if cid not in wizard:
         return
     try:
-        gb, days = [number(x) for x in m.text.split("|")]
-        assert gb > 0 and 0 < days <= 3650
-    except Exception:
-        return ask(cid, "فرمت: حجم | روز\nمثال: 30 | 30", new_user, oid)
+        gb = number(m.text)
+        assert 1 <= gb <= 100_000
+    except (ValueError, AssertionError):
+        return ask_gb(cid, "❌ فقط عدد.\n\n")
+    wizard[cid]["gb"] = gb
+    ask_days(cid)
+
+
+def ask_days(cid, note=""):
+    data = wizard[cid]
+    ask(cid, note + "۳ از ۳ ┃ مدت را به روز بفرست (مثال: 30)", got_days, to=back(f"w_gb:{data['oid']}"))
+
+
+def got_days(m):
+    cid = m.chat.id
+    if cid not in wizard:
+        return
+    try:
+        days = number(m.text)
+        assert 1 <= days <= 3650
+    except (ValueError, AssertionError):
+        return ask_days(cid, "❌ عدد بین ۱ تا ۳۶۵۰.\n\n")
+    make_user(cid, m.from_user.id, days)
+
+
+def make_user(cid, uid, days):
+    data = wizard.get(cid)
+    o = data and my_order(data["oid"], uid)
+    if not o:
+        return
+    oid, name, gb = data["oid"], data["name"], data["gb"]
+    panel = back(f"mine:{oid}", "🔙 بازگشت به پنل")
     try:
         row = one("SELECT group_id FROM panels WHERE id=?", (o["pid"],))
         if not row or not row[0]:
-            return bot.send_message(cid, "ساخت کاربر برای این پنل هنوز فعال نشده. به پشتیبانی پیام بده.")
+            return bot.send_message(cid, "ساخت کاربر برای این پنل هنوز فعال نشده. به پشتیبانی پیام بده.",
+                                    reply_markup=kb(panel))
         a = admin_info(o["sid"], o["user"])
         limit = a.get("data_limit")
         if a.get("status") != "active" or (limit and gb * GB > limit - a["used_traffic"]):
-            return bot.send_message(cid, "حجم پنل کافی نیست یا پنل غیرفعال است.")
-        name = "u" + secrets.token_hex(4)
-        user = api(o["sid"], "POST", "/api/user", json={
-            "username": name, "data_limit": gb * GB, "group_ids": [row[0]], "status": "active",
-            "expire": (datetime.now(timezone.utc) + timedelta(days=days)).isoformat()})
+            return bot.send_message(cid, "حجم پنل کافی نیست یا پنل غیرفعال است.",
+                                    reply_markup=kb(back(f"w_gb:{oid}"), panel))
+        try:
+            user = api(o["sid"], "POST", "/api/user", json={
+                "username": name, "data_limit": gb * GB, "group_ids": [row[0]], "status": "active",
+                "expire": (datetime.now(timezone.utc) + timedelta(days=days)).isoformat()})
+        except RuntimeError as e:
+            if str(e).startswith("409"):
+                return ask_name(cid, oid, "❌ این اسم قبلاً گرفته شده.\n\n")
+            raise
         try:
             by_name(o["sid"], "PUT", "user", name, "/set_owner",
                     params={"admin_username": o["user"]})
@@ -807,23 +918,27 @@ def new_user(m, oid):
             raise
     except Exception as e:
         return report(cid, oid, e)
+    wizard.pop(cid, None)
     link = user.get("subscription_url", "")
     if link.startswith("/"):
         link = server(o["sid"])[0] + link
-    text = f"✅ کاربر <code>{name}</code>\n📦 {gb} گیگ ┃ ⏳ {days} روز\n\n<code>{html.escape(link)}</code>"
+    text = (f"✅ کاربر <code>{name}</code> ساخته شد\n📦 {gb} گیگ ┃ ⏳ {days} روز\n\n"
+            f"🔗 لینک ساب:\n<code>{html.escape(link)}</code>")
+    markup = kb(("👤 ساخت کاربر بعدی", f"m_new:{oid}"), panel, HOME)
     if qrcode and link:
         image = io.BytesIO()
         qrcode.make(link).save(image, "PNG")
         image.seek(0)
-        bot.send_photo(cid, image, caption=text if len(text) <= 1000 else None)
         if len(text) <= 1000:
-            return
-    bot.send_message(cid, text)
+            return notify_photo(cid, image, caption=text, reply_markup=markup)
+        notify_photo(cid, image)
+    notify(cid, text, reply_markup=markup)
 
 
 def report(cid, oid, error):
-    bot.send_message(cid, "❌ انجام نشد. کمی بعد دوباره امتحان کن.")
-    bot.send_message(ADMIN_ID, f"خطا در سفارش #{oid}:\n{html.escape(str(error)[:500])}")
+    bot.send_message(cid, "❌ انجام نشد. کمی بعد دوباره امتحان کن.",
+                     reply_markup=kb(back(f"mine:{oid}"), HOME))
+    notify(ADMIN_ID, f"خطا در سفارش #{oid}:\n{html.escape(str(error)[:500])}")
 
 
 def manage_click(cid, uid, key, val):
@@ -836,7 +951,7 @@ def manage_click(cid, uid, key, val):
         if key == "mine":
             panel_view(cid, uid, oid)
         elif key == "m_chart":
-            usage_chart(cid, o)
+            usage_chart(cid, o, oid)
         elif key == "m_vol":
             volume_menu(cid, o, oid)
         elif key == "m_add":
@@ -844,7 +959,7 @@ def manage_click(cid, uid, key, val):
             if plan:
                 confirm_volume(cid, oid, *plan)
         elif key == "m_custom":
-            ask(cid, "چند گیگ اضافه شود؟", custom_volume, oid)
+            ask(cid, "چند گیگ اضافه شود؟", custom_volume, oid, to=back(f"m_vol:{oid}"))
         elif key == "m_pay":
             gb, price = parts[1], parts[2]
             # قیمت دوباره از دیتابیس بررسی می‌شود
@@ -853,18 +968,20 @@ def manage_click(cid, uid, key, val):
             if plan or (per and per[0] and price == gb * per[0]):
                 add_volume(cid, uid, oid, gb, price)
         elif key == "m_new":
-            ask(cid, "حجم (گیگ) و مدت (روز) کاربر:\nمثال: 30 | 30", new_user, oid)
+            ask_name(cid, oid)
         elif key in ("m_on", "m_off"):
             action = "activate" if key == "m_on" else "disable"
             by_name(o["sid"], "POST", "admin", o["user"], f"/users/{action}")
-            bot.send_message(cid, "✅ کاربران وصل شدند." if key == "m_on" else "⛔ کاربران قطع شدند.")
+            bot.send_message(cid, "✅ کاربران وصل شدند." if key == "m_on" else "⛔ کاربران قطع شدند.",
+                             reply_markup=kb(back(f"mine:{oid}")))
         elif key == "m_pass":
             bot.send_message(cid, "رمز فعلی باطل شود؟",
-                             reply_markup=kb(("بله، رمز جدید بده", f"m_pass2:{oid}")))
+                             reply_markup=kb(("بله، رمز جدید بده", f"m_pass2:{oid}"), back(f"mine:{oid}")))
         elif key == "m_pass2":
             password = make_password()
             by_name(o["sid"], "PUT", "admin", o["user"], json={"password": password})
-            bot.send_message(cid, f"🔑 رمز جدید:\n<code>{password}</code>")
+            q("UPDATE orders SET password=? WHERE id=?", (password, oid))
+            panel_view(cid, uid, oid)
         elif key == "m_del":
             bot.send_message(cid, "⚠️ پنل و همه کاربرانش حذف می‌شوند و مبلغی برنمی‌گردد.",
                              reply_markup=kb(("ادامه", f"m_del2:{oid}"), ("انصراف", f"mine:{oid}")))
@@ -874,9 +991,9 @@ def manage_click(cid, uid, key, val):
         elif key == "m_del3":
             by_name(o["sid"], "DELETE", "admin", o["user"], "/users")
             by_name(o["sid"], "DELETE", "admin", o["user"])
-            q("UPDATE orders SET status='deleted' WHERE id=?", (oid,))
-            bot.send_message(cid, "پنل حذف شد.")
-            bot.send_message(ADMIN_ID, f"🗑 خریدار پنل سفارش #{oid} را حذف کرد.")
+            q("UPDATE orders SET status='deleted', password=NULL WHERE id=?", (oid,))
+            bot.send_message(cid, "پنل حذف شد.", reply_markup=kb(HOME))
+            notify(ADMIN_ID, f"🗑 خریدار پنل سفارش #{oid} را حذف کرد.")
     except Exception as e:
         report(cid, oid, e)
 
@@ -912,13 +1029,30 @@ def on_click(c):
     add_user(c.from_user)
     bot.clear_step_handler_by_chat_id(cid)
     key, _, val = c.data.partition(":")
-    if key.startswith("a_"):
+    clear(cid)
+    # رسید پرداخت و کیوآر کاربر پاک نمی‌شوند
+    if not getattr(c.message, "photo", None):
+        delete(cid, c.message.message_id)
+    if key == "home":
+        wizard.pop(cid, None)
+        bot.send_message(cid, "🏠 منوی اصلی", reply_markup=main_menu(uid))
+    elif key == "buy":
+        buy_menu(cid)
+    elif key == "wallet":
+        wallet_menu(cid, uid)
+    elif key == "list":
+        order_list(cid, "status='done' AND user_id=?", (uid,), "mine")
+    elif key == "w_name":
+        ask_name(cid, int(val))
+    elif key == "w_gb" and cid in wizard and "name" in wizard[cid]:
+        ask_gb(cid)
+    elif key.startswith("a_"):
         if uid == ADMIN_ID:
             admin_click(cid, key, val)
     elif key == "p":
         show_plans(cid, int(val))
     elif key == "c":
-        ask(cid, "چند گیگ می‌خوای؟", custom_gb, int(val))
+        ask(cid, "چند گیگ می‌خوای؟", custom_gb, int(val), to=back(f"p:{val}"))
     elif key == "b":
         row = one("SELECT panel_id, gb, price FROM plans WHERE id=?", (int(val),))
         if row:
@@ -926,7 +1060,7 @@ def on_click(c):
     elif key == "pay":
         pay(cid, uid, int(val))
     elif key == "top":
-        ask(cid, "چه مبلغی شارژ کنی؟ (تومان)", topup_amount)
+        ask(cid, "چه مبلغی شارژ کنی؟ (تومان)", topup_amount, to=back("wallet"))
     elif key == "mine" or key.startswith("m_"):
         manage_click(cid, uid, key, val)
 
