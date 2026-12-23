@@ -27,13 +27,14 @@ GB = 1024 ** 3
 BUY, WALLET, MINE, SUPPORT = "🛒 خرید پنل نمایندگی", "👛 کیف پول", "📂 پنل‌های من", "🎧 پشتیبانی"
 SUPER = "👑 سوپر ادمین"
 USER_MODE = "👤 حالت کاربر"
-NEW_USER = "➕ ساخت کاربر"
+TEST = "🧪 اکانت تست"
 ADMIN_BUTTONS = {
     "📦 پلن‌های نمایندگی": "a_plans", "👛 کیف پول کاربران": "a_wallet",
     "🗂 پنل‌های مشتریان": "a_orders", "🎧 تنظیم پشتیبانی": "a_support",
     "💳 شماره کارت": "a_card", "🔌 اتصال پنل": "a_connect",
+    "🧪 مدیریت اکانت تست": "a_tests",
 }
-MENU = {NEW_USER, BUY, WALLET, MINE, SUPPORT, SUPER, USER_MODE, *ADMIN_BUTTONS}
+MENU = {TEST, BUY, WALLET, MINE, SUPPORT, SUPER, USER_MODE, *ADMIN_BUTTONS}
 bot = telebot.TeleBot(BOT_TOKEN, parse_mode="HTML")
 pending = {}  # پنل در حال ساخت
 
@@ -241,7 +242,7 @@ def connection_status(sid):
 def main_menu(uid):
     m = ReplyKeyboardMarkup(resize_keyboard=True, row_width=2)
     m.add(BUY)
-    m.add(NEW_USER)
+    m.add(TEST)
     m.add(WALLET, MINE)
     m.add(SUPPORT)
     if uid == ADMIN_ID:
@@ -271,8 +272,8 @@ def on_menu(m):
     delete(cid, m.message_id)
     if text == BUY:
         buy_menu(cid)
-    elif text == NEW_USER:
-        pick_panel(cid, uid)
+    elif text == TEST:
+        test_menu(cid)
     elif text == WALLET:
         wallet_menu(cid, uid)
     elif text == MINE:
@@ -442,7 +443,7 @@ def admin_menu(cid):
     m.add(buttons[0])
     m.add(*buttons[1:3])
     m.add(*buttons[3:5])
-    m.add(buttons[5])
+    m.add(*buttons[5:7])
     m.add(USER_MODE)
     bot.send_message(cid, "👑 پنل مدیریت:", reply_markup=m)
 
@@ -608,6 +609,20 @@ def admin_click(cid, key, val):
             return bot.send_message(cid, "اول سرور پنل‌های فروشی که از این استفاده می‌کنند را عوض کن.")
         q("DELETE FROM servers WHERE id=?", (int(val),))
         bot.send_message(cid, "قطع شد.")
+    elif key == "a_tests":
+        tests_admin(cid)
+    elif key == "a_test":
+        bot.send_message(cid, "اکانت تست این پنل:", reply_markup=kb(
+            ("✏️ تنظیم حجم و مدت", f"a_tset:{val}"), ("⛔ خاموش کردن", f"a_toff:{val}"),
+            ("♻️ اجازه دوباره به همه", f"a_treset:{val}")))
+    elif key == "a_tset":
+        ask(cid, "حجم تست؟ (مثال: 500 مگ یا 1 گیگ)", save_test_size, int(val))
+    elif key == "a_toff":
+        q("UPDATE panels SET test_mb=0 WHERE id=?", (int(val),))
+        tests_admin(cid)
+    elif key == "a_treset":
+        q("DELETE FROM tests WHERE panel_id=?", (int(val),))
+        bot.send_message(cid, "✅ همه می‌توانند دوباره تست بگیرند.")
     elif key == "a_plans":
         rows = q("SELECT id, name FROM panels")[0]
         bot.send_message(cid, "پنل‌های فروشی:", reply_markup=kb(
@@ -658,9 +673,99 @@ def admin_click(cid, key, val):
         review(int(val), key == "a_ok")
 
 
+# ---------- اکانت تست ----------
+q("CREATE TABLE IF NOT EXISTS tests(user_id INTEGER, panel_id INTEGER, PRIMARY KEY(user_id, panel_id))")
+
+
+def mb_text(mb):
+    return f"{mb / 1024:g} گیگ" if mb >= 1024 else f"{mb} مگ"
+
+
+def parse_mb(text):
+    t = (text or "").strip().lower().replace("٫", ".").replace(" ", "")
+    for suffix, factor in (("گیگ", 1024), ("مگ", 1), ("gb", 1024), ("mb", 1), ("g", 1024), ("m", 1)):
+        if t.endswith(suffix):
+            mb = int(float(t[:-len(suffix)]) * factor)
+            if 1 <= mb <= 100 * 1024:
+                return mb
+    raise ValueError
+
+
+def test_menu(cid):
+    rows = q("SELECT id, name, test_mb, test_hours FROM panels WHERE test_mb>0")[0]
+    bot.send_message(cid, "🧪 تست کدام پنل را می‌خواهی؟" if rows else "فعلاً اکانت تست فعال نیست.",
+                     reply_markup=kb(*[(f"{n} ┃ {mb_text(mb)} ┃ {h} ساعت", f"t:{i}")
+                                       for i, n, mb, h in rows], HOME))
+
+
+def make_test(cid, uid, pid):
+    row = one("SELECT server_id, test_mb, test_hours FROM panels WHERE id=? AND test_mb>0", (pid,))
+    if not row:
+        return
+    sid, mb, hours = row
+    # اول ثبت می‌شود تا با دو بار زدن، دو تست ساخته نشود
+    if not q("INSERT OR IGNORE INTO tests VALUES(?,?)", (uid, pid))[2]:
+        return bot.send_message(cid, "قبلاً اکانت تست این پنل را گرفته‌ای.", reply_markup=kb(HOME))
+    try:
+        data = api(sid, "GET", "/api/groups/simple")
+        groups = data if isinstance(data, list) else data["groups"]
+        name = "test" + secrets.token_hex(4)
+        user = api(sid, "POST", "/api/user", json={
+            "username": name, "data_limit": mb * 1024 ** 2, "status": "active",
+            "group_ids": [g["id"] for g in groups],
+            "expire": (datetime.now(timezone.utc) + timedelta(hours=hours)).isoformat()})
+    except Exception as e:
+        q("DELETE FROM tests WHERE user_id=? AND panel_id=?", (uid, pid))
+        notify(ADMIN_ID, f"خطا در اکانت تست:\n{html.escape(str(e)[:500])}")
+        return bot.send_message(cid, "❌ ساخت تست انجام نشد.", reply_markup=kb(HOME))
+    send_config(cid, sid, user, f"🧪 اکانت تست <code>{name}</code>\n📦 {mb_text(mb)} ┃ ⏳ {hours} ساعت",
+                kb(HOME))
+
+
+def send_config(cid, sid, user, title, markup):
+    link = user.get("subscription_url", "")
+    if link.startswith("/"):
+        link = server(sid)[0] + link
+    text = f"{title}\n\n🔗 لینک ساب:\n<code>{html.escape(link)}</code>"
+    if qrcode and link:
+        image = io.BytesIO()
+        qrcode.make(link).save(image, "PNG")
+        image.seek(0)
+        if len(text) <= 1000:
+            return notify_photo(cid, image, caption=text, reply_markup=markup)
+        notify_photo(cid, image)
+    notify(cid, text, reply_markup=markup)
+
+
+def tests_admin(cid):
+    rows = q("SELECT id, name, test_mb, test_hours FROM panels")[0]
+    bot.send_message(cid, "🧪 تست کدام پنل؟" if rows else "اول یک پنل فروشی بساز.", reply_markup=kb(
+        *[(f"{n} ┃ " + (f"{mb_text(mb)} / {h} ساعت" if mb else "خاموش"), f"a_test:{i}")
+          for i, n, mb, h in rows]))
+
+
+def save_test_size(m, pid):
+    try:
+        mb = parse_mb(m.text)
+    except ValueError:
+        return ask(m.chat.id, "مثلاً بنویس: 500 مگ یا 1 گیگ", save_test_size, pid)
+    ask(m.chat.id, "مدت تست چند ساعت باشد؟", save_test_hours, pid, mb)
+
+
+def save_test_hours(m, pid, mb):
+    try:
+        hours = number(m.text)
+        assert 1 <= hours <= 720
+    except (ValueError, AssertionError):
+        return ask(m.chat.id, "عدد بین ۱ تا ۷۲۰ بفرست.", save_test_hours, pid, mb)
+    q("UPDATE panels SET test_mb=?, test_hours=? WHERE id=?", (mb, hours, pid))
+    tests_admin(m.chat.id)
+
+
 # ---------- مدیریت پنل توسط خریدار ----------
 lock = threading.Lock()  # جلوگیری از تغییر هم‌زمان حجم
-for table, column, kind in (("panels", "group_id", "INTEGER"), ("orders", "password", "TEXT"), ("orders", "warned", "INTEGER DEFAULT 0")):
+for table, column, kind in (("panels", "group_id", "INTEGER"), ("orders", "password", "TEXT"), ("panels", "test_mb", "INTEGER"),
+                            ("panels", "test_hours", "INTEGER"), ("orders", "warned", "INTEGER DEFAULT 0")):
     if column not in [c[1] for c in q(f"PRAGMA table_info({table})")[0]]:
         q(f"ALTER TABLE {table} ADD COLUMN {column} {kind}")
 
@@ -824,19 +929,10 @@ def add_volume(cid, uid, oid, gb, price):
 wizard = {}  # (چت) -> اطلاعات کاربر در حال ساخت
 
 
-def pick_panel(cid, uid):
-    rows = q("""SELECT o.id, o.username, p.name FROM orders o LEFT JOIN panels p ON p.id=o.panel_id
-                WHERE o.user_id=? AND o.status='done' ORDER BY o.id DESC LIMIT 30""", (uid,))[0]
-    if not rows:
-        return bot.send_message(cid, "اول باید یک پنل بخری.", reply_markup=kb(HOME))
-    bot.send_message(cid, "۱ از ۴ ┃ کاربر در کدام پنل ساخته شود؟", reply_markup=kb(
-        *[(f"{name or 'پنل'} ┃ {user}", f"w_name:{i}") for i, user, name in rows], HOME))
-
-
 def ask_name(cid, oid, note=""):
     wizard[cid] = {"oid": oid}
-    ask(cid, note + "۲ از ۴ ┃ اسم کاربر را بفرست\n(حروف انگلیسی، عدد یا _ ، حداقل ۳ حرف)",
-        got_name, to=back("w_pick"))
+    ask(cid, note + "۱ از ۳ ┃ اسم کاربر را بفرست\n(حروف انگلیسی، عدد یا _ ، حداقل ۳ حرف)",
+        got_name, to=back(f"mine:{oid}", "🔙 بازگشت به پنل"))
 
 
 def got_name(m):
@@ -852,7 +948,7 @@ def got_name(m):
 
 def ask_gb(cid, note=""):
     data = wizard[cid]
-    ask(cid, note + "۳ از ۴ ┃ حجم را به گیگ بفرست (مثال: 30)", got_gb, to=back(f"w_name:{data['oid']}"))
+    ask(cid, note + "۲ از ۳ ┃ حجم را به گیگ بفرست (مثال: 30)", got_gb, to=back(f"w_name:{data['oid']}"))
 
 
 def got_gb(m):
@@ -870,7 +966,7 @@ def got_gb(m):
 
 def ask_days(cid, note=""):
     data = wizard[cid]
-    ask(cid, note + "۴ از ۴ ┃ مدت را به روز بفرست (مثال: 30)", got_days, to=back(f"w_gb:{data['oid']}"))
+    ask(cid, note + "۳ از ۳ ┃ مدت را به روز بفرست (مثال: 30)", got_days, to=back(f"w_gb:{data['oid']}"))
 
 
 def got_days(m):
@@ -917,20 +1013,8 @@ def make_user(cid, uid, days):
     except Exception as e:
         return report(cid, oid, e)
     wizard.pop(cid, None)
-    link = user.get("subscription_url", "")
-    if link.startswith("/"):
-        link = server(o["sid"])[0] + link
-    text = (f"✅ کاربر <code>{name}</code> ساخته شد\n📦 {gb} گیگ ┃ ⏳ {days} روز\n\n"
-            f"🔗 لینک ساب:\n<code>{html.escape(link)}</code>")
-    markup = kb(("👤 ساخت کاربر بعدی", f"m_new:{oid}"), panel, HOME)
-    if qrcode and link:
-        image = io.BytesIO()
-        qrcode.make(link).save(image, "PNG")
-        image.seek(0)
-        if len(text) <= 1000:
-            return notify_photo(cid, image, caption=text, reply_markup=markup)
-        notify_photo(cid, image)
-    notify(cid, text, reply_markup=markup)
+    send_config(cid, o["sid"], user, f"✅ کاربر <code>{name}</code> ساخته شد\n📦 {gb} گیگ ┃ ⏳ {days} روز",
+                kb(("👤 ساخت کاربر بعدی", f"m_new:{oid}"), panel, HOME))
 
 
 def report(cid, oid, error):
@@ -1040,9 +1124,8 @@ def on_click(c):
         wallet_menu(cid, uid)
     elif key == "list":
         order_list(cid, "status='done' AND user_id=?", (uid,), "mine")
-    elif key == "w_pick":
-        wizard.pop(cid, None)
-        pick_panel(cid, uid)
+    elif key == "t":
+        make_test(cid, uid, int(val))
     elif key == "w_name":
         if my_order(int(val), uid):
             ask_name(cid, int(val))
