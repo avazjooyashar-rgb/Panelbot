@@ -163,7 +163,7 @@ def balance(uid):
 def style_of(data):
     if data.startswith(("pay:", "m_pay:", "top", "m_vol:", "a_ok:")):
         return "success"
-    if data.startswith(("m_del", "m_off:", "a_no:", "a_del:", "a_off:")):
+    if data.startswith(("m_del", "m_off:", "a_no:", "a_del", "a_off:", "a_dp:")):
         return "danger"
     if data.startswith(("p:", "b:", "c:", "mine:", "amt:", "t:", "m_new:", "w_name:")):
         return "primary"
@@ -172,11 +172,12 @@ def style_of(data):
 
 def kb(*buttons):
     m = InlineKeyboardMarkup(row_width=1)
-    items = []
-    for text, data in buttons:
-        style = style_of(data)
-        items.append(Btn(text, callback_data=data, **({"style": style} if style else {})))
-    m.add(*items)
+    for row in buttons:
+        items = []
+        for text, data in (row if isinstance(row, list) else [row]):
+            style = style_of(data)
+            items.append(Btn(text, callback_data=data, **({"style": style} if style else {})))
+        m.row(*items)
     return m
 
 
@@ -303,7 +304,7 @@ def on_menu(m):
     if text == BUY:
         buy_menu(cid)
     elif text == TEST:
-        test_menu(cid)
+        make_tests(cid, uid)
     elif text == HELP:
         help_menu(cid)
     elif text == WALLET:
@@ -375,7 +376,8 @@ def order_list(cid, where, args, key):
         return bot.send_message(cid, "هنوز پنلی ثبت نشده.", reply_markup=kb(HOME))
     bot.send_message(cid, card("📂 پنل‌های من" if key == "mine" else "🗂 پنل‌های مشتریان",
                                f"تعداد: {len(rows)}\n👇 برای دیدن جزئیات روی پنل بزن"),
-                     reply_markup=kb(*[(f"💠 {u} ┃ {size(gb)}", f"{key}:{i}") for i, u, gb in rows], HOME))
+                     reply_markup=kb(*[(f"💠 {u} ┃ {size(gb)}", f"{key}:{i}") for i, u, gb in rows],
+                                     *([back("home")] if key == "mine" else [])))
 
 
 def order_detail(cid, oid, owner=None):
@@ -392,7 +394,7 @@ def order_detail(cid, oid, owner=None):
             f"💰 {price:,} تومان\n📅 {created or '-'}\n{usage_text(sid, username)}")
     if not owner:
         text += f"\n\nخریدار: {html.escape(name or '-')} (<code>{uid}</code>)"
-    bot.send_message(cid, text)
+    bot.send_message(cid, text, reply_markup=None if owner else kb(back("a_orders")))
 
 
 # ---------- خرید ----------
@@ -454,7 +456,7 @@ def pay(cid, uid, oid):
     bot.send_message(cid, f"✅ پنل شما ساخته شد\n\n🌐 {html.escape(server(sid)[0])}/dashboard/\n"
                           f"👤 <code>{username}</code>\n🔑 <code>{password}</code>\n📦 {gb} گیگ\n\n"
                           "یوزر و رمز همیشه در «پنل‌های من» هست.",
-                     reply_markup=kb(("📂 رفتن به پنل", f"mine:{oid}"), HOME))
+                     reply_markup=kb(("📂 رفتن به پنل", f"mine:{oid}")))
     notify(ADMIN_ID, f"💰 فروش جدید: #{oid} - {gb} گیگ - {price:,} تومان")
 
 
@@ -511,10 +513,11 @@ def review(tid, approve):
 def admin_menu(cid):
     m = ReplyKeyboardMarkup(resize_keyboard=True, row_width=2)
     buttons = list(ADMIN_BUTTONS)
-    m.add(buttons[0])
-    m.add(*buttons[1:3])
-    m.add(*buttons[3:5])
-    m.add(*buttons[5:7])
+    plans, wallet, orders, support, card_no, connect, tests = buttons
+    m.add(plans)
+    m.add(orders, wallet)
+    m.add(tests, support)
+    m.add(connect, card_no)
     m.add(USER_MODE)
     bot.send_message(cid, "👑 پنل مدیریت:", reply_markup=m)
 
@@ -608,28 +611,48 @@ def save_name(m):
 
 
 def panel_screen(cid, pid):
-    row = one("SELECT name, per_gb, server_id FROM panels WHERE id=?", (pid,))
+    row = one("SELECT name, per_gb, server_id, test_mb, test_hours FROM panels WHERE id=?", (pid,))
     if not row:
         return
-    name, per_gb, sid = row
-    plans = q("SELECT id, gb, price FROM plans WHERE panel_id=? ORDER BY gb", (pid,))[0]
-    lines = [f"• {size(g)}: {p:,} تومان" for _, g, p in plans] or ["هنوز پلنی نیست."]
+    name, per_gb, sid, mb, hours = row
+    count = one("SELECT COUNT(*) FROM plans WHERE panel_id=?", (pid,))[0]
     url = (server(sid) or ("وصل نیست",))[0]
-    custom = f"هر گیگ {per_gb:,} تومان" if per_gb else "خاموش"
-    buttons = [(f"➕ {size(g)}", f"a_pl:{pid}-{g}") for g in (200, 500, 1000)]
-    buttons += [("➕ حجم دیگر", f"a_other:{pid}"), ("✏️ قیمت حجم دلخواه", f"a_pg:{pid}"),
-                ("🔌 انتخاب سرور", f"a_change:{pid}")]
-    buttons += [(f"🗑 حذف {size(g)}", f"a_dp:{i}") for i, g, _ in plans]
-    buttons.append(("❌ حذف این پنل", f"a_del:{pid}"))
-    bot.send_message(cid, f"📦 <b>{html.escape(name)}</b>\n🌐 {html.escape(url)}\n"
-                          f"✏️ حجم دلخواه: {custom}\n\n" + "\n".join(lines),
-                     reply_markup=kb(*buttons))
+    bot.send_message(cid, card(f"📦 {html.escape(name)}",
+                               f"🌐 {html.escape(host(url))}\n💎 تعداد پلن: {count}\n"
+                               f"✏️ حجم دلخواه: {f'هر گیگ {per_gb:,} تومان' if per_gb else 'خاموش'}\n"
+                               f"🧪 تست: {f'{mb_text(mb)} / {hours} ساعت' if mb else 'خاموش'}"),
+                     reply_markup=kb(("💎 پلن‌ها و قیمت‌ها", f"a_list:{pid}"),
+                                     [("✏️ حجم دلخواه", f"a_pg:{pid}"), ("🧪 تست", f"a_test:{pid}")],
+                                     ("⚙️ تنظیمات", f"a_set:{pid}"), back("a_plans")))
+
+
+def plans_screen(cid, pid):
+    rows = q("SELECT id, gb, price FROM plans WHERE panel_id=? ORDER BY gb", (pid,))[0]
+    lines = "\n".join(f"• {size(g)}: <b>{p:,}</b> تومان" for _, g, p in rows) or "هنوز پلنی نیست."
+    deletes = [(f"🗑 {size(g)}", f"a_dp:{i}") for i, g, _ in rows]
+    bot.send_message(cid, card("💎 پلن‌ها و قیمت‌ها", lines + "\n\nبرای افزودن یا تغییر قیمت بزن:"),
+                     reply_markup=kb([(f"➕ {size(g)}", f"a_pl:{pid}-{g}") for g in (200, 500, 1000)],
+                                     ("➕ حجم دیگر", f"a_other:{pid}"),
+                                     *[deletes[i:i + 2] for i in range(0, len(deletes), 2)],
+                                     back(f"a_panel:{pid}")))
+
+
+def settings_screen(cid, pid):
+    bot.send_message(cid, card("⚙️ تنظیمات پنل فروشی"), reply_markup=kb(
+        ("✏️ تغییر اسم", f"a_ren:{pid}"), ("🔌 تغییر سرور و نقش", f"a_change:{pid}"),
+        ("❌ حذف این پنل", f"a_del:{pid}"), back(f"a_panel:{pid}")))
+
+
+def save_rename(m, pid):
+    if m.text:
+        q("UPDATE panels SET name=? WHERE id=?", (m.text.strip()[:40], pid))
+    panel_screen(m.chat.id, pid)
 
 
 def store_plan(cid, pid, gb, price):
     q("DELETE FROM plans WHERE panel_id=? AND gb=?", (pid, gb))
     q("INSERT INTO plans(panel_id,gb,price) VALUES(?,?,?)", (pid, gb, price))
-    panel_screen(cid, pid)
+    plans_screen(cid, pid)
 
 
 def save_price(m, pid, gb):
@@ -675,7 +698,7 @@ def admin_click(cid, key, val):
                          reply_markup=kb(*server_buttons("a_server"), ("➕ اتصال پنل", "a_newconn")))
     elif key == "a_server":
         bot.send_message(cid, connection_status(int(val)), reply_markup=kb(
-            ("🔍 بررسی دوباره", f"a_server:{val}"), ("⛔ قطع اتصال", f"a_off:{val}")))
+            ("🔍 بررسی دوباره", f"a_server:{val}"), ("⛔ قطع اتصال", f"a_off:{val}"), back("a_connect")))
     elif key == "a_off":
         if one("SELECT 1 FROM panels WHERE server_id=?", (int(val),)):
             return bot.send_message(cid, "اول سرور پنل‌های فروشی که از این استفاده می‌کنند را عوض کن.")
@@ -686,7 +709,7 @@ def admin_click(cid, key, val):
     elif key == "a_test":
         bot.send_message(cid, "اکانت تست این پنل:", reply_markup=kb(
             ("✏️ تنظیم حجم و مدت", f"a_tset:{val}"), ("⛔ خاموش کردن", f"a_toff:{val}"),
-            ("♻️ اجازه دوباره به همه", f"a_treset:{val}")))
+            ("♻️ اجازه دوباره به همه", f"a_treset:{val}"), back(f"a_panel:{val}")))
     elif key == "a_tset":
         ask(cid, "حجم تست؟ (مثال: 500 مگ یا 1 گیگ)", save_test_size, int(val))
     elif key == "a_toff":
@@ -697,7 +720,7 @@ def admin_click(cid, key, val):
         bot.send_message(cid, "✅ همه می‌توانند دوباره تست بگیرند.")
     elif key == "a_plans":
         rows = q("SELECT id, name FROM panels")[0]
-        bot.send_message(cid, "پنل‌های فروشی:", reply_markup=kb(
+        bot.send_message(cid, card("📦 پلن‌های نمایندگی", "پنل فروشی را انتخاب کن:"), reply_markup=kb(
             *[(f"🛠 {n}", f"a_panel:{i}") for i, n in rows], ("➕ پنل فروشی جدید", "a_new")))
     elif key in ("a_new", "a_change"):
         if not server_buttons("a_use"):
@@ -721,22 +744,31 @@ def admin_click(cid, key, val):
         panel_screen(cid, pid)
     elif key == "a_panel":
         panel_screen(cid, int(val))
+    elif key == "a_list":
+        plans_screen(cid, int(val))
+    elif key == "a_set":
+        settings_screen(cid, int(val))
+    elif key == "a_ren":
+        ask(cid, "اسم جدید:", save_rename, int(val), to=back(f"a_set:{val}"))
     elif key == "a_pl":
         pid, gb = map(int, val.split("-"))
-        ask(cid, f"قیمت {size(gb)} (تومان):", save_price, pid, gb)
+        ask(cid, f"قیمت {size(gb)} (تومان):", save_price, pid, gb, to=back(f"a_list:{pid}"))
     elif key == "a_other":
-        ask(cid, "چند گیگ؟", save_size, int(val))
+        ask(cid, "چند گیگ؟", save_size, int(val), to=back(f"a_list:{val}"))
     elif key == "a_pg":
-        ask(cid, "قیمت هر گیگ برای حجم دلخواه (۰ = خاموش):", save_per_gb, int(val))
+        ask(cid, "قیمت هر گیگ برای حجم دلخواه (۰ = خاموش):", save_per_gb, int(val), to=back(f"a_panel:{val}"))
     elif key == "a_dp":
         row = one("SELECT panel_id FROM plans WHERE id=?", (int(val),))
         if row:
             q("DELETE FROM plans WHERE id=?", (int(val),))
-            panel_screen(cid, row[0])
+            plans_screen(cid, row[0])
     elif key == "a_del":
+        bot.send_message(cid, "این پنل فروشی و پلن‌هایش حذف شود؟", reply_markup=kb(
+            ("🗑 بله، حذف کن", f"a_del2:{val}"), back(f"a_set:{val}")))
+    elif key == "a_del2":
         q("DELETE FROM plans WHERE panel_id=?", (int(val),))
         q("DELETE FROM panels WHERE id=?", (int(val),))
-        bot.send_message(cid, "حذف شد.")
+        bot.send_message(cid, "حذف شد.", reply_markup=kb(back("a_plans")))
     elif key == "a_orders":
         order_list(cid, "status='done'", (), "a_order")
     elif key == "a_order":
@@ -763,35 +795,37 @@ def parse_mb(text):
     raise ValueError
 
 
-def test_menu(cid):
-    rows = q("SELECT id, name, test_mb, test_hours FROM panels WHERE test_mb>0")[0]
-    bot.send_message(cid, "🧪 تست کدام پنل را می‌خواهی؟" if rows else "فعلاً اکانت تست فعال نیست.",
-                     reply_markup=kb(*[(f"{n} ┃ {mb_text(mb)} ┃ {h} ساعت", f"t:{i}")
-                                       for i, n, mb, h in rows], HOME))
-
-
-def make_test(cid, uid, pid):
-    row = one("SELECT server_id, test_mb, test_hours FROM panels WHERE id=? AND test_mb>0", (pid,))
-    if not row:
-        return
-    sid, mb, hours = row
-    # اول ثبت می‌شود تا با دو بار زدن، دو تست ساخته نشود
-    if not q("INSERT OR IGNORE INTO tests VALUES(?,?)", (uid, pid))[2]:
-        return bot.send_message(cid, "قبلاً اکانت تست این پنل را گرفته‌ای.", reply_markup=kb(HOME))
-    try:
-        data = api(sid, "GET", "/api/groups/simple")
-        groups = data if isinstance(data, list) else data["groups"]
-        name = "test" + secrets.token_hex(4)
-        user = api(sid, "POST", "/api/user", json={
-            "username": name, "data_limit": mb * 1024 ** 2, "status": "active",
-            "group_ids": [g["id"] for g in groups],
-            "expire": (datetime.now(timezone.utc) + timedelta(hours=hours)).isoformat()})
-    except Exception as e:
-        q("DELETE FROM tests WHERE user_id=? AND panel_id=?", (uid, pid))
-        notify(ADMIN_ID, f"خطا در اکانت تست:\n{html.escape(str(e)[:500])}")
-        return bot.send_message(cid, "❌ ساخت تست انجام نشد.", reply_markup=kb(HOME))
-    send_config(cid, sid, user, f"🧪 اکانت تست <code>{name}</code>\n📦 {mb_text(mb)} ┃ ⏳ {hours} ساعت",
-                kb(HOME))
+def make_tests(cid, uid):
+    rows = q("SELECT id, name, server_id, test_mb, test_hours FROM panels WHERE test_mb>0")[0]
+    if not rows:
+        return bot.send_message(cid, "فعلاً اکانت تست فعال نیست.", reply_markup=kb(back("home")))
+    made = failed = 0
+    for pid, panel, sid, mb, hours in rows:
+        # اول ثبت می‌شود تا با دو بار زدن، دو تست ساخته نشود
+        if not q("INSERT OR IGNORE INTO tests VALUES(?,?)", (uid, pid))[2]:
+            continue
+        try:
+            data = api(sid, "GET", "/api/groups/simple")
+            groups = data if isinstance(data, list) else data["groups"]
+            name = "test" + secrets.token_hex(4)
+            user = api(sid, "POST", "/api/user", json={
+                "username": name, "data_limit": mb * 1024 ** 2, "status": "active",
+                "group_ids": [g["id"] for g in groups],
+                "expire": (datetime.now(timezone.utc) + timedelta(hours=hours)).isoformat()})
+        except Exception as e:
+            q("DELETE FROM tests WHERE user_id=? AND panel_id=?", (uid, pid))
+            notify(ADMIN_ID, f"خطا در اکانت تست:\n{html.escape(str(e)[:500])}")
+            failed += 1
+            continue
+        send_config(cid, sid, user, f"🧪 تست {html.escape(panel)}\n📦 {mb_text(mb)} ┃ ⏳ {hours} ساعت", None)
+        made += 1
+    if failed:
+        note = "❌ ساخت بعضی تست‌ها انجام نشد. بعداً دوباره امتحان کن."
+    elif made:
+        note = f"✅ {made} اکانت تست ساخته شد."
+    else:
+        note = "قبلاً اکانت تست گرفته‌ای."
+    bot.send_message(cid, note, reply_markup=kb(back("home")))
 
 
 def send_config(cid, sid, user, title, markup):
@@ -919,7 +953,7 @@ def panel_view(cid, uid, oid):
     m.add(Btn("🔑 رمز جدید", callback_data=f"m_pass:{oid}"),
           Btn("🔄 بروزرسانی", callback_data=f"mine:{oid}"))
     m.add(Btn("🗑 حذف پنل", callback_data=f"m_del:{oid}"))
-    m.add(Btn("🔙 بازگشت", callback_data="list"), Btn(HOME[0], callback_data=HOME[1]))
+    m.add(Btn("🔙 بازگشت", callback_data="list"))
     bot.send_message(cid, text, reply_markup=m)
 
 
@@ -1197,8 +1231,6 @@ def on_click(c):
         wallet_menu(cid, uid)
     elif key == "list":
         order_list(cid, "status='done' AND user_id=?", (uid,), "mine")
-    elif key == "t":
-        make_test(cid, uid, int(val))
     elif key == "w_name":
         if my_order(int(val), uid):
             ask_name(cid, int(val))
