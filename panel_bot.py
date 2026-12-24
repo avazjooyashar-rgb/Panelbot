@@ -3,15 +3,12 @@ pip install pyTelegramBotAPI requests "qrcode[pil]"
 """
 import html
 import io
-import ipaddress
 import os
 import secrets
-import socket
 import sqlite3
 import string
 import threading
 import time
-from urllib.parse import urlparse
 from datetime import datetime, timedelta, timezone
 
 import requests
@@ -1055,8 +1052,7 @@ def panel_view(cid, uid, oid, note=""):
           Btn("⛔ قطع کاربران", callback_data=f"m_off:{oid}"))
     m.add(Btn("🔑 رمز جدید", callback_data=f"m_pass:{oid}"),
           Btn("🔄 بروزرسانی", callback_data=f"mine:{oid}"))
-    m.add(Btn("📥 انتقال کاربران", callback_data=f"m_move:{oid}"),
-          Btn("🤝 انتقال مالکیت", callback_data=f"m_give:{oid}"))
+    m.add(Btn("🤝 انتقال مالکیت", callback_data=f"m_give:{oid}"))
     m.add(Btn("🗑 حذف پنل", callback_data=f"m_del:{oid}"))
     m.add(Btn("🔙 بازگشت", callback_data="list"))
     bot.send_message(cid, text, reply_markup=m)
@@ -1280,11 +1276,6 @@ def manage_click(cid, uid, key, val):
                 to=back(f"mine:{oid}"))
         elif key == "m_give2":
             give_panel(cid, o, oid, parts[1])
-        elif key == "m_move":
-            ask(cid, "۱ از ۳ ┃ آدرس پنل قبلی:\n(مثال: https://panel.example.com:8000)", move_url, oid,
-                to=back(f"mine:{oid}"))
-        elif key == "m_movego":
-            start_move(cid, o, oid)
         elif key == "m_del":
             bot.send_message(cid, "⚠️ پنل و همه کاربرانش حذف می‌شوند و مبلغی برنمی‌گردد.",
                              reply_markup=kb(("ادامه", f"m_del2:{oid}"), ("انصراف", f"mine:{oid}")))
@@ -1605,16 +1596,22 @@ def missing_channels(uid):
     return missing
 
 
-def must_join(cid, uid):
+def must_join(cid, uid, retry=False):
     missing = missing_channels(uid)
     if not missing:
         return False
     markup = InlineKeyboardMarkup()
-    for username, title in missing:
-        markup.row(Btn(f"📢 {title}", url=f"https://t.me/{username[1:]}"))
-    markup.row(Btn("✅ عضو شدم", callback_data="joined"))
-    bot.send_message(cid, card("📢 عضویت اجباری", "برای استفاده از ربات اول در کانال عضو شو."),
-                     reply_markup=markup)
+    for number_, (username, title) in enumerate(missing, 1):
+        markup.row(Btn(f"📢 عضویت در {title} ({number_})" if len(missing) > 1 else f"📢 عضویت در {title}",
+                       url=f"https://t.me/{username[1:]}", style="primary"))
+    markup.row(Btn("✅ عضو شدم، ورود به ربات", callback_data="joined", style="success"))
+    warning = "❗️ <b>هنوز عضو نشده‌ای.</b> اول عضو شو، بعد دوباره بزن.\n\n" if retry else ""
+    bot.send_message(cid, card("🔐 یک قدم تا ورود",
+                               warning + "👋 خوش آمدی!\n\n"
+                               "برای استفاده از ربات، اول در کانال ما عضو شو 👇\n\n"
+                               "🎁 اخبار، تخفیف‌ها و اطلاعیه‌ها آنجا منتشر می‌شود.\n\n"
+                               "1️⃣ دکمه آبی را بزن و عضو شو\n"
+                               "2️⃣ برگرد و دکمه سبز را بزن"), reply_markup=markup)
     return True
 
 
@@ -1701,135 +1698,6 @@ def give_panel(cid, o, oid, target):
         pass
 
 
-# ---------- انتقال کاربران از پنل دیگر ----------
-moves, busy = {}, set()
-
-
-def public_url(url):
-    # ربات نباید به آدرس‌های داخلی سرور درخواست بزند
-    parsed = urlparse(url)
-    if parsed.scheme != "https" or not parsed.hostname:
-        return False
-    try:
-        infos = socket.getaddrinfo(parsed.hostname, parsed.port or 443)
-    except OSError:
-        return False
-    return all(ipaddress.ip_address(i[4][0]).is_global for i in infos)
-
-
-def source_users(url, username, password):
-    r = requests.post(f"{url}/api/admin/token", data={"username": username, "password": password},
-                      timeout=20, allow_redirects=False)
-    r.raise_for_status()
-    headers = {"Authorization": f"Bearer {r.json()['access_token']}"}
-    users, offset = [], 0
-    while offset < 5000:
-        r = requests.get(f"{url}/api/users", headers=headers, timeout=30, allow_redirects=False,
-                         params={"admin": username, "offset": offset, "limit": 500})
-        r.raise_for_status()
-        data = r.json()
-        users += data["users"]
-        offset += 500
-        if offset >= data["total"]:
-            break
-    return users
-
-
-def move_url(m, oid):
-    url = (m.text or "").strip().split("/dashboard")[0].rstrip("/")
-    if not public_url(url):
-        return ask(m.chat.id, "آدرس معتبر نیست (باید https باشد). دوباره بفرست:", move_url, oid,
-                   to=back(f"mine:{oid}"))
-    ask(m.chat.id, "۲ از ۳ ┃ یوزرنیم پنل قبلی:", move_user, oid, url, to=back(f"m_move:{oid}"))
-
-
-def move_user(m, oid, url):
-    ask(m.chat.id, "۳ از ۳ ┃ رمز پنل قبلی:\n(ذخیره نمی‌شود)", move_pass, oid, url,
-        (m.text or "").strip(), to=back(f"m_move:{oid}"))
-
-
-def move_pass(m, oid, url, username):
-    cid = m.chat.id
-    delete(cid, m.message_id)
-    o = my_order(oid, m.from_user.id)
-    if not o:
-        return
-    main = server(o["sid"])
-    same = host(url).lower() == host(main[0]).lower()
-    again = kb(("🔁 دوباره", f"m_move:{oid}"), back(f"mine:{oid}"))
-    if same and username in (o["user"], main[1]):
-        return bot.send_message(cid, "این حساب را نمی‌شود منتقل کرد.", reply_markup=again)
-    try:
-        users = source_users(url, username, m.text or "")
-    except Exception:
-        return bot.send_message(cid, "❌ ورود به پنل قبلی نشد. آدرس، یوزر و رمز را بررسی کن.",
-                                reply_markup=again)
-    active = [u for u in users if u.get("status") == "active"]
-    movable = [u for u in active if u.get("data_limit")]  # حجم نامحدود منتقل نمی‌شود
-    if not movable:
-        return bot.send_message(cid, "کاربر فعالِ قابل انتقالی پیدا نشد.", reply_markup=again)
-    moves[cid] = {"oid": oid, "same": same, "users": movable}
-    need = sum(max(0, u["data_limit"] - u.get("used_traffic", 0)) for u in movable) / GB
-    note = ("لینک‌های ساب عوض نمی‌شوند." if same else
-            "لینک ساب جدید می‌شود و باید به کاربرها بدهی. بعد از انتقال، پنل قبلی را قطع کن.")
-    bot.send_message(cid, card("📥 آماده انتقال",
-                               f"👥 کاربر قابل انتقال: {len(movable)}\n"
-                               f"⏭ رد می‌شوند (غیرفعال یا نامحدود): {len(users) - len(movable)}\n"
-                               f"📦 حجم باقی‌مانده آن‌ها: {need:.1f} گیگ\n\nℹ️ {note}"),
-                     reply_markup=kb(("✅ شروع انتقال", f"m_movego:{oid}"), back(f"mine:{oid}")))
-
-
-def run_move(cid, o, data):
-    oid, done, failed = data["oid"], 0, 0
-    try:
-        groups = []
-        if not data["same"]:
-            found = api(o["sid"], "GET", "/api/groups/simple")
-            groups = [g["id"] for g in (found if isinstance(found, list) else found["groups"])]
-        for u in data["users"]:
-            try:
-                if data["same"]:
-                    by_name(o["sid"], "PUT", "user", u["username"], "/set_owner",
-                            params={"admin_username": o["user"]})
-                else:
-                    body = {"username": u["username"], "status": "active", "group_ids": groups,
-                            "data_limit": max(1, u["data_limit"] - u.get("used_traffic", 0)),
-                            "expire": u.get("expire")}
-                    if u.get("proxy_settings"):
-                        body["proxy_settings"] = u["proxy_settings"]
-                    api(o["sid"], "POST", "/api/user", json=body)
-                    try:
-                        by_name(o["sid"], "PUT", "user", u["username"], "/set_owner",
-                                params={"admin_username": o["user"]})
-                    except Exception:
-                        by_name(o["sid"], "DELETE", "user", u["username"])
-                        raise
-                done += 1
-            except Exception as e:
-                failed += 1
-                print("move:", oid, u.get("username"), e)
-        notify(cid, f"📥 انتقال تمام شد.\n✅ موفق: {done}\n❌ ناموفق: {failed}",
-               reply_markup=kb(("📂 دیدن پنل", f"mine:{oid}")))
-    except Exception as e:
-        report(cid, oid, e)
-    finally:
-        busy.discard(oid)
-
-
-def start_move(cid, o, oid):
-    data = moves.pop(cid, None)
-    if not data or data["oid"] != oid or oid in busy:
-        return
-    a = admin_info(o["sid"], o["user"])
-    need = sum(max(0, u["data_limit"] - u.get("used_traffic", 0)) for u in data["users"])
-    if a.get("data_limit") and need > a["data_limit"] - a["used_traffic"]:
-        return bot.send_message(cid, "حجم باقی‌مانده پنلت کافی نیست. اول حجم اضافه کن.",
-                                reply_markup=kb(("➕ افزایش حجم", f"m_vol:{oid}"), back(f"mine:{oid}")))
-    busy.add(oid)
-    bot.send_message(cid, "⏳ در حال انتقال... تمام که شد خبر می‌دهم.", reply_markup=kb(HOME))
-    threading.Thread(target=run_move, args=(cid, o, data), daemon=True).start()
-
-
 @bot.callback_query_handler(func=lambda c: True)
 def on_click(c):
     bot.answer_callback_query(c.id)
@@ -1846,7 +1714,7 @@ def on_click(c):
         delete(cid, c.message.message_id)
     if key in ("a_ok", "a_no") and uid == ADMIN_ID:
         delete(cid, c.message.message_id)
-    if must_join(cid, uid):
+    if must_join(cid, uid, retry=key == "joined"):
         return
     if key == "joined":
         bot.send_message(cid, "✅ خوش آمدی!", reply_markup=main_menu(uid))
