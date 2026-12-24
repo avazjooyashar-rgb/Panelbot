@@ -3,12 +3,15 @@ pip install pyTelegramBotAPI requests "qrcode[pil]"
 """
 import html
 import io
+import ipaddress
 import os
 import secrets
+import socket
 import sqlite3
 import string
 import threading
 import time
+from urllib.parse import urlparse
 from datetime import datetime, timedelta, timezone
 
 import requests
@@ -36,7 +39,7 @@ ADMIN_BUTTONS = {
     "📊 آمار": "a_stats", "💰 مدیریت پرداختی‌ها": "a_payments",
     "📣 پیام همگانی": "a_broadcast", "🎧 تنظیم پشتیبانی": "a_support",
     "💳 شماره کارت": "a_card", "🔌 اتصال پنل": "a_connect",
-    "💾 بک‌آپ": "a_bk",
+    "📢 عضویت اجباری": "a_join", "💾 بک‌آپ": "a_bk",
 }
 MENU = {HELP, TEST, BUY, WALLET, MINE, SUPPORT, SUPER, USER_MODE, *ADMIN_BUTTONS}
 bot = telebot.TeleBot(BOT_TOKEN, parse_mode="HTML")
@@ -57,7 +60,7 @@ def delete(cid, mid):
 
 
 ADMIN_ROOTS = {"a_plans", "a_users", "a_orders", "a_stats", "a_payments", "a_broadcast",
-               "a_support", "a_card", "a_connect", "a_bk", "a_send", "a_cancel"}
+               "a_support", "a_card", "a_connect", "a_bk", "a_send", "a_cancel", "a_join", "a_btn"}
 
 
 def admin_parent(key, val):
@@ -70,7 +73,7 @@ def admin_parent(key, val):
         (("a_pl", "a_other", "a_dp"), f"a_list:{first}"),
         (("a_tset", "a_toff", "a_treset"), f"a_test:{first}"),
         (("a_ren", "a_del", "a_change"), f"a_set:{first}"),
-        (("a_newcard",), "a_card"), (("a_user", "a_find"), "a_users:0"),
+        (("a_jadd", "a_jdel"), "a_join"), (("a_newcard",), "a_card"), (("a_user", "a_find"), "a_users:0"),
         (("a_bal", "a_hist", "a_msg", "a_block"), f"a_user:{first}"),
         (("a_order",), "a_orders"), (("a_server", "a_newconn", "a_off"), "a_connect"),
         (("a_backup", "a_auto", "a_restore", "a_dorestore"), "a_bk"),
@@ -338,6 +341,8 @@ def step(m, handler, args, admin_back=None):
     if is_blocked(m.from_user.id):
         return
     clear(m.chat.id)
+    if must_join(m.chat.id, m.from_user.id):
+        return
     current.admin_back = admin_back
     handler(m, *args)
     delete(m.chat.id, m.message_id)
@@ -351,6 +356,8 @@ def on_menu(m):
         return bot.send_message(cid, "🚫 دسترسی شما مسدود شده است.")
     clear(cid)
     delete(cid, m.message_id)
+    if must_join(cid, uid):
+        return
     if text == BUY:
         buy_menu(cid)
     elif text == TEST:
@@ -563,9 +570,8 @@ def admin_menu(cid):
     m = ReplyKeyboardMarkup(resize_keyboard=True, row_width=2)
     buttons = list(ADMIN_BUTTONS)
     m.add(buttons[0])
-    for i in range(1, 9, 2):
+    for i in range(1, len(buttons), 2):
         m.add(*buttons[i:i + 2])
-    m.add(buttons[9])
     m.add(USER_MODE)
     bot.send_message(cid, "👑 پنل مدیریت:", reply_markup=m)
 
@@ -832,11 +838,22 @@ def admin_click(cid, key, val):
     elif key == "a_broadcast":
         ask(cid, "متن پیام همگانی را بفرست:", draft_broadcast)
     elif key == "a_send" and cid in drafts:
-        threading.Thread(target=broadcast, args=(drafts.pop(cid),), daemon=True).start()
+        draft = drafts.pop(cid)
+        threading.Thread(target=broadcast, args=(draft["text"], draft["buttons"]), daemon=True).start()
         bot.send_message(cid, "⏳ در حال ارسال...")
     elif key == "a_cancel":
         drafts.pop(cid, None)
         bot.send_message(cid, "لغو شد.")
+    elif key == "a_btn" and cid in drafts:
+        drafts[cid]["buttons"] ^= {val}
+        preview(cid)
+    elif key == "a_join":
+        join_screen(cid)
+    elif key == "a_jadd":
+        ask(cid, "ربات را ادمین کانال کن، بعد یوزرنیم کانال را بفرست (مثال: @MyChannel):", save_channel)
+    elif key == "a_jdel":
+        q("DELETE FROM channels WHERE username=?", (val,))
+        join_screen(cid)
     elif key == "a_bk":
         backup_screen(cid)
     elif key == "a_backup":
@@ -1038,6 +1055,8 @@ def panel_view(cid, uid, oid, note=""):
           Btn("⛔ قطع کاربران", callback_data=f"m_off:{oid}"))
     m.add(Btn("🔑 رمز جدید", callback_data=f"m_pass:{oid}"),
           Btn("🔄 بروزرسانی", callback_data=f"mine:{oid}"))
+    m.add(Btn("📥 انتقال کاربران", callback_data=f"m_move:{oid}"),
+          Btn("🤝 انتقال مالکیت", callback_data=f"m_give:{oid}"))
     m.add(Btn("🗑 حذف پنل", callback_data=f"m_del:{oid}"))
     m.add(Btn("🔙 بازگشت", callback_data="list"))
     bot.send_message(cid, text, reply_markup=m)
@@ -1256,6 +1275,16 @@ def manage_click(cid, uid, key, val):
             by_name(o["sid"], "PUT", "admin", o["user"], json={"password": password})
             q("UPDATE orders SET password=? WHERE id=?", (password, oid))
             panel_view(cid, uid, oid)
+        elif key == "m_give":
+            ask(cid, "آیدی عددی گیرنده را بفرست.\n(در «کیف پول» خودش نوشته شده)", ask_receiver, oid,
+                to=back(f"mine:{oid}"))
+        elif key == "m_give2":
+            give_panel(cid, o, oid, parts[1])
+        elif key == "m_move":
+            ask(cid, "۱ از ۳ ┃ آدرس پنل قبلی:\n(مثال: https://panel.example.com:8000)", move_url, oid,
+                to=back(f"mine:{oid}"))
+        elif key == "m_movego":
+            start_move(cid, o, oid)
         elif key == "m_del":
             bot.send_message(cid, "⚠️ پنل و همه کاربرانش حذف می‌شوند و مبلغی برنمی‌گردد.",
                              reply_markup=kb(("ادامه", f"m_del2:{oid}"), ("انصراف", f"mine:{oid}")))
@@ -1466,16 +1495,15 @@ def receipt_screen(cid, tid):
 def draft_broadcast(m):
     if not m.text:
         return ask(m.chat.id, "فقط متن بفرست.", draft_broadcast)
-    drafts[m.chat.id] = m.text
-    bot.send_message(m.chat.id, card("📣 پیش‌نمایش", html.escape(m.text)),
-                     reply_markup=kb([("✅ ارسال به همه", "a_send"), ("❌ لغو", "a_cancel")]))
+    drafts[m.chat.id] = {"text": m.text, "buttons": set()}
+    preview(m.chat.id)
 
 
-def broadcast(text):
+def broadcast(text, chosen=()):
     sent = failed = 0
     for (uid,) in q("SELECT id FROM users WHERE COALESCE(blocked,0)=0")[0]:
         try:
-            notify(uid, html.escape(text))
+            notify(uid, html.escape(text), reply_markup=shortcut_markup(chosen))
             sent += 1
         except Exception:
             failed += 1
@@ -1560,6 +1588,248 @@ def do_restore(cid):
     threading.Timer(2, os._exit, (0,)).start()  # systemd دوباره اجرا می‌کند
 
 
+# ---------- عضویت اجباری ----------
+q("CREATE TABLE IF NOT EXISTS channels(username TEXT PRIMARY KEY, title TEXT)")
+
+
+def missing_channels(uid):
+    if uid == ADMIN_ID:
+        return []
+    missing = []
+    for username, title in q("SELECT username, title FROM channels")[0]:
+        try:
+            if bot.get_chat_member(username, uid).status in ("left", "kicked"):
+                missing.append((username, title))
+        except Exception as e:  # اگر ربات از ادمینی حذف شده، کاربر گیر نکند
+            print("join check:", username, e)
+    return missing
+
+
+def must_join(cid, uid):
+    missing = missing_channels(uid)
+    if not missing:
+        return False
+    markup = InlineKeyboardMarkup()
+    for username, title in missing:
+        markup.row(Btn(f"📢 {title}", url=f"https://t.me/{username[1:]}"))
+    markup.row(Btn("✅ عضو شدم", callback_data="joined"))
+    bot.send_message(cid, card("📢 عضویت اجباری", "برای استفاده از ربات اول در کانال عضو شو."),
+                     reply_markup=markup)
+    return True
+
+
+def join_screen(cid):
+    rows = q("SELECT username, title FROM channels")[0]
+    bot.send_message(cid, card("📢 عضویت اجباری",
+                               "ربات باید در هر کانال ادمین باشد." if rows else "هنوز کانالی اضافه نشده."),
+                     reply_markup=kb(*[(f"🗑 {t} ┃ {u}", f"a_jdel:{u}") for u, t in rows],
+                                     ("➕ افزودن کانال", "a_jadd")))
+
+
+def save_channel(m):
+    username = "@" + (m.text or "").strip().replace("https://t.me/", "").lstrip("@")
+    try:
+        chat = bot.get_chat(username)
+        assert bot.get_chat_member(username, bot.get_me().id).status == "administrator"
+    except Exception:
+        return ask(m.chat.id, "❌ کانال پیدا نشد یا ربات در آن ادمین نیست.\nیوزرنیم را دوباره بفرست:",
+                   save_channel)
+    q("INSERT OR REPLACE INTO channels VALUES(?,?)", (username, chat.title))
+    join_screen(m.chat.id)
+
+
+# ---------- پیام همگانی با دکمه میانبر ----------
+SHORTCUTS = {"buy": "🛒 خرید پنل", "test": "🧪 اکانت تست", "wallet": "👛 کیف پول",
+             "list": "📂 پنل‌های من", "help": "📖 راهنما"}
+
+
+def shortcut_markup(chosen):
+    return kb(*[(label, f"go:{k}") for k, label in SHORTCUTS.items() if k in chosen]) if chosen else None
+
+
+def preview(cid):
+    draft = drafts[cid]
+    toggles = [(f"{'✅' if k in draft['buttons'] else '⬜'} {label}", f"a_btn:{k}")
+               for k, label in SHORTCUTS.items()]
+    bot.send_message(cid, card("📣 پیش‌نمایش", html.escape(draft["text"]) +
+                               "\n\n👇 دکمه‌هایی که زیر پیام بیاید را انتخاب کن"),
+                     reply_markup=kb(*[toggles[i:i + 2] for i in range(0, len(toggles), 2)],
+                                     [("✅ ارسال به همه", "a_send"), ("❌ لغو", "a_cancel")]))
+
+
+def open_shortcut(cid, uid, key):
+    if key == "buy":
+        buy_menu(cid)
+    elif key == "test":
+        make_tests(cid, uid)
+    elif key == "wallet":
+        wallet_menu(cid, uid)
+    elif key == "list":
+        order_list(cid, "status='done' AND user_id=?", (uid,), "mine")
+    elif key == "help":
+        help_menu(cid)
+
+
+# ---------- انتقال مالکیت ----------
+def ask_receiver(m, oid):
+    uid, cid = m.from_user.id, m.chat.id
+    back_to = back(f"mine:{oid}")
+    try:
+        target = number(m.text)
+        assert target != uid and one("SELECT 1 FROM users WHERE id=? AND COALESCE(blocked,0)=0", (target,))
+    except (ValueError, AssertionError):
+        return ask(cid, "آیدی معتبر نیست. گیرنده باید ربات را استارت کرده باشد. دوباره بفرست:",
+                   ask_receiver, oid, to=back_to)
+    name = one("SELECT name FROM users WHERE id=?", (target,))[0]
+    bot.send_message(cid, card("🤝 تایید انتقال",
+                               f"پنل به {html.escape(name or '-')} (<code>{target}</code>) منتقل می‌شود.\n"
+                               "رمز عوض می‌شود و دیگر به آن دسترسی نداری."),
+                     reply_markup=kb(("✅ انتقال بده", f"m_give2:{oid}-{target}"), back_to))
+
+
+def give_panel(cid, o, oid, target):
+    if not one("SELECT 1 FROM users WHERE id=? AND COALESCE(blocked,0)=0", (target,)):
+        return
+    password = make_password()
+    by_name(o["sid"], "PUT", "admin", o["user"], json={"password": password})
+    q("UPDATE orders SET user_id=?, password=?, warned=0 WHERE id=?", (target, password, oid))
+    bot.send_message(cid, "✅ پنل منتقل شد.", reply_markup=kb(HOME))
+    try:
+        notify(target, "🎁 یک پنل به حساب تو منتقل شد.",
+               reply_markup=kb(("📂 دیدن پنل", f"mine:{oid}")))
+    except Exception:
+        pass
+
+
+# ---------- انتقال کاربران از پنل دیگر ----------
+moves, busy = {}, set()
+
+
+def public_url(url):
+    # ربات نباید به آدرس‌های داخلی سرور درخواست بزند
+    parsed = urlparse(url)
+    if parsed.scheme != "https" or not parsed.hostname:
+        return False
+    try:
+        infos = socket.getaddrinfo(parsed.hostname, parsed.port or 443)
+    except OSError:
+        return False
+    return all(ipaddress.ip_address(i[4][0]).is_global for i in infos)
+
+
+def source_users(url, username, password):
+    r = requests.post(f"{url}/api/admin/token", data={"username": username, "password": password},
+                      timeout=20, allow_redirects=False)
+    r.raise_for_status()
+    headers = {"Authorization": f"Bearer {r.json()['access_token']}"}
+    users, offset = [], 0
+    while offset < 5000:
+        r = requests.get(f"{url}/api/users", headers=headers, timeout=30, allow_redirects=False,
+                         params={"admin": username, "offset": offset, "limit": 500})
+        r.raise_for_status()
+        data = r.json()
+        users += data["users"]
+        offset += 500
+        if offset >= data["total"]:
+            break
+    return users
+
+
+def move_url(m, oid):
+    url = (m.text or "").strip().split("/dashboard")[0].rstrip("/")
+    if not public_url(url):
+        return ask(m.chat.id, "آدرس معتبر نیست (باید https باشد). دوباره بفرست:", move_url, oid,
+                   to=back(f"mine:{oid}"))
+    ask(m.chat.id, "۲ از ۳ ┃ یوزرنیم پنل قبلی:", move_user, oid, url, to=back(f"m_move:{oid}"))
+
+
+def move_user(m, oid, url):
+    ask(m.chat.id, "۳ از ۳ ┃ رمز پنل قبلی:\n(ذخیره نمی‌شود)", move_pass, oid, url,
+        (m.text or "").strip(), to=back(f"m_move:{oid}"))
+
+
+def move_pass(m, oid, url, username):
+    cid = m.chat.id
+    delete(cid, m.message_id)
+    o = my_order(oid, m.from_user.id)
+    if not o:
+        return
+    main = server(o["sid"])
+    same = host(url).lower() == host(main[0]).lower()
+    again = kb(("🔁 دوباره", f"m_move:{oid}"), back(f"mine:{oid}"))
+    if same and username in (o["user"], main[1]):
+        return bot.send_message(cid, "این حساب را نمی‌شود منتقل کرد.", reply_markup=again)
+    try:
+        users = source_users(url, username, m.text or "")
+    except Exception:
+        return bot.send_message(cid, "❌ ورود به پنل قبلی نشد. آدرس، یوزر و رمز را بررسی کن.",
+                                reply_markup=again)
+    active = [u for u in users if u.get("status") == "active"]
+    movable = [u for u in active if u.get("data_limit")]  # حجم نامحدود منتقل نمی‌شود
+    if not movable:
+        return bot.send_message(cid, "کاربر فعالِ قابل انتقالی پیدا نشد.", reply_markup=again)
+    moves[cid] = {"oid": oid, "same": same, "users": movable}
+    need = sum(max(0, u["data_limit"] - u.get("used_traffic", 0)) for u in movable) / GB
+    note = ("لینک‌های ساب عوض نمی‌شوند." if same else
+            "لینک ساب جدید می‌شود و باید به کاربرها بدهی. بعد از انتقال، پنل قبلی را قطع کن.")
+    bot.send_message(cid, card("📥 آماده انتقال",
+                               f"👥 کاربر قابل انتقال: {len(movable)}\n"
+                               f"⏭ رد می‌شوند (غیرفعال یا نامحدود): {len(users) - len(movable)}\n"
+                               f"📦 حجم باقی‌مانده آن‌ها: {need:.1f} گیگ\n\nℹ️ {note}"),
+                     reply_markup=kb(("✅ شروع انتقال", f"m_movego:{oid}"), back(f"mine:{oid}")))
+
+
+def run_move(cid, o, data):
+    oid, done, failed = data["oid"], 0, 0
+    try:
+        groups = []
+        if not data["same"]:
+            found = api(o["sid"], "GET", "/api/groups/simple")
+            groups = [g["id"] for g in (found if isinstance(found, list) else found["groups"])]
+        for u in data["users"]:
+            try:
+                if data["same"]:
+                    by_name(o["sid"], "PUT", "user", u["username"], "/set_owner",
+                            params={"admin_username": o["user"]})
+                else:
+                    body = {"username": u["username"], "status": "active", "group_ids": groups,
+                            "data_limit": max(1, u["data_limit"] - u.get("used_traffic", 0)),
+                            "expire": u.get("expire")}
+                    if u.get("proxy_settings"):
+                        body["proxy_settings"] = u["proxy_settings"]
+                    api(o["sid"], "POST", "/api/user", json=body)
+                    try:
+                        by_name(o["sid"], "PUT", "user", u["username"], "/set_owner",
+                                params={"admin_username": o["user"]})
+                    except Exception:
+                        by_name(o["sid"], "DELETE", "user", u["username"])
+                        raise
+                done += 1
+            except Exception as e:
+                failed += 1
+                print("move:", oid, u.get("username"), e)
+        notify(cid, f"📥 انتقال تمام شد.\n✅ موفق: {done}\n❌ ناموفق: {failed}",
+               reply_markup=kb(("📂 دیدن پنل", f"mine:{oid}")))
+    except Exception as e:
+        report(cid, oid, e)
+    finally:
+        busy.discard(oid)
+
+
+def start_move(cid, o, oid):
+    data = moves.pop(cid, None)
+    if not data or data["oid"] != oid or oid in busy:
+        return
+    a = admin_info(o["sid"], o["user"])
+    need = sum(max(0, u["data_limit"] - u.get("used_traffic", 0)) for u in data["users"])
+    if a.get("data_limit") and need > a["data_limit"] - a["used_traffic"]:
+        return bot.send_message(cid, "حجم باقی‌مانده پنلت کافی نیست. اول حجم اضافه کن.",
+                                reply_markup=kb(("➕ افزایش حجم", f"m_vol:{oid}"), back(f"mine:{oid}")))
+    busy.add(oid)
+    bot.send_message(cid, "⏳ در حال انتقال... تمام که شد خبر می‌دهم.", reply_markup=kb(HOME))
+    threading.Thread(target=run_move, args=(cid, o, data), daemon=True).start()
+
+
 @bot.callback_query_handler(func=lambda c: True)
 def on_click(c):
     bot.answer_callback_query(c.id)
@@ -1571,11 +1841,18 @@ def on_click(c):
     key, _, val = c.data.partition(":")
     clear(cid)
     # رسید پرداخت و کیوآر کاربر پاک نمی‌شوند
-    if not getattr(c.message, "photo", None):
+    # پیام همگانی دکمه‌دار هم می‌ماند
+    if not getattr(c.message, "photo", None) and key != "go":
         delete(cid, c.message.message_id)
     if key in ("a_ok", "a_no") and uid == ADMIN_ID:
         delete(cid, c.message.message_id)
-    if key == "home":
+    if must_join(cid, uid):
+        return
+    if key == "joined":
+        bot.send_message(cid, "✅ خوش آمدی!", reply_markup=main_menu(uid))
+    elif key == "go":
+        open_shortcut(cid, uid, val)
+    elif key == "home":
         wizard.pop(cid, None)
         bot.send_message(cid, "🏠 منوی اصلی", reply_markup=main_menu(uid))
     elif key == "buy":
