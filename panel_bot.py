@@ -31,10 +31,12 @@ TEST = "🧪 اکانت تست"
 HELP = "📖 راهنما"
 LINE = "━━━━━━━━━━━━━━━━━━━━"
 ADMIN_BUTTONS = {
-    "📦 پلن‌های نمایندگی": "a_plans", "👛 کیف پول کاربران": "a_wallet",
-    "🗂 پنل‌های مشتریان": "a_orders", "🎧 تنظیم پشتیبانی": "a_support",
+    "📦 پلن‌های نمایندگی": "a_plans",
+    "👥 کاربران و کیف پول": "a_users", "🗂 پنل‌های مشتریان": "a_orders",
+    "📊 آمار": "a_stats", "🧾 رسیدها": "a_receipts",
+    "📣 پیام همگانی": "a_broadcast", "🎧 تنظیم پشتیبانی": "a_support",
     "💳 شماره کارت": "a_card", "🔌 اتصال پنل": "a_connect",
-    "🧪 مدیریت اکانت تست": "a_tests",
+    "💾 بک‌آپ": "a_bk",
 }
 MENU = {HELP, TEST, BUY, WALLET, MINE, SUPPORT, SUPER, USER_MODE, *ADMIN_BUTTONS}
 bot = telebot.TeleBot(BOT_TOKEN, parse_mode="HTML")
@@ -139,6 +141,10 @@ def size(gb):
 
 q("CREATE TABLE IF NOT EXISTS history(id INTEGER PRIMARY KEY, user_id INTEGER,"
   " amount INTEGER, title TEXT, created TEXT)")
+
+
+if "file_id" not in [c[1] for c in q("PRAGMA table_info(topups)")[0]]:
+    q("ALTER TABLE topups ADD COLUMN file_id TEXT")
 
 
 def setting(key, default=""):
@@ -290,6 +296,8 @@ def step(m, handler, args):
     # اگر وسط کار دکمه منو یا /start زده شد، همان اجرا شود
     if m.text and (m.text.startswith("/") or m.text in MENU):
         return on_menu(m)
+    if is_blocked(m.from_user.id):
+        return
     clear(m.chat.id)
     handler(m, *args)
     delete(m.chat.id, m.message_id)
@@ -299,6 +307,8 @@ def step(m, handler, args):
 def on_menu(m):
     uid, cid, text = m.from_user.id, m.chat.id, m.text
     add_user(m.from_user)
+    if is_blocked(uid):
+        return bot.send_message(cid, "🚫 دسترسی شما مسدود شده است.")
     clear(cid)
     delete(cid, m.message_id)
     if text == BUY:
@@ -471,8 +481,7 @@ def topup_amount(m):
 
 
 def start_topup(cid, amount):
-    number_text = setting("card", os.environ.get("CARD", "شماره کارت تنظیم نشده (حالت تست)"))
-    ask(cid, card("💳 واریز", f"💰 مبلغ: <b>{amount:,}</b> تومان\n\n{html.escape(number_text)}\n\n"
+    ask(cid, card("💳 واریز", f"💰 مبلغ: <b>{amount:,}</b> تومان\n\n{card_info()}\n\n"
                              "📸 بعد از واریز، عکس رسید را بفرست."),
         topup_receipt, amount, to=back("top"))
 
@@ -480,8 +489,8 @@ def start_topup(cid, amount):
 def topup_receipt(m, amount):
     if not m.photo:
         return ask(m.chat.id, "فقط عکس رسید را بفرست.", topup_receipt, amount, to=back("top"))
-    tid = q("INSERT INTO topups(user_id,amount,status) VALUES(?,?,'review')",
-            (m.from_user.id, amount))[1]
+    tid = q("INSERT INTO topups(user_id,amount,status,file_id) VALUES(?,?,'review',?)",
+            (m.from_user.id, amount, m.photo[-1].file_id))[1]
     notify_photo(ADMIN_ID, m.photo[-1].file_id,
                    caption=f"شارژ #{tid}\nکاربر: {m.from_user.id}\nمبلغ: {amount:,} تومان",
                    reply_markup=kb(("✅ تایید", f"a_ok:{tid}"), ("❌ رد", f"a_no:{tid}")))
@@ -513,37 +522,24 @@ def review(tid, approve):
 def admin_menu(cid):
     m = ReplyKeyboardMarkup(resize_keyboard=True, row_width=2)
     buttons = list(ADMIN_BUTTONS)
-    plans, wallet, orders, support, card_no, connect, tests = buttons
-    m.add(plans)
-    m.add(orders, wallet)
-    m.add(tests, support)
-    m.add(connect, card_no)
+    m.add(buttons[0])
+    for i in range(1, 9, 2):
+        m.add(*buttons[i:i + 2])
+    m.add(buttons[9])
     m.add(USER_MODE)
     bot.send_message(cid, "👑 پنل مدیریت:", reply_markup=m)
-
-
-def wallet_user(m):
-    try:
-        uid = number(m.text)
-    except ValueError:
-        return bot.send_message(m.chat.id, "آیدی عددی معتبر نبود.")
-    row = one("SELECT name, balance FROM users WHERE id=?", (uid,))
-    if not row:
-        return bot.send_message(m.chat.id, "این کاربر هنوز ربات را استارت نکرده.")
-    ask(m.chat.id, f"{html.escape(row[0] or '-')}\nموجودی: {row[1]:,} تومان\n\n"
-                   "مبلغ تغییر را بفرست (برای کم کردن: ‎-50000):", wallet_change, uid)
 
 
 def wallet_change(m, uid):
     try:
         amount = number(m.text)
     except ValueError:
-        return bot.send_message(m.chat.id, "عدد معتبر نبود.")
-    if not q("UPDATE users SET balance=balance+? WHERE id=? AND balance+?>=0",
-             (amount, uid, amount))[2]:
-        return bot.send_message(m.chat.id, "موجودی نمی‌تواند منفی شود.")
+        return ask(m.chat.id, "عدد معتبر نبود. دوباره بفرست:", wallet_change, uid, to=back(f"a_user:{uid}"))
+    if not q("UPDATE users SET balance=balance+? WHERE id=? AND balance+?>=0", (amount, uid, amount))[2]:
+        return bot.send_message(m.chat.id, "موجودی نمی‌تواند منفی شود.",
+                                reply_markup=kb(back(f"a_user:{uid}")))
     record(uid, amount, "تغییر توسط مدیریت")
-    bot.send_message(m.chat.id, f"✅ موجودی جدید: {balance(uid):,} تومان")
+    user_screen(m.chat.id, uid)
 
 
 def save_support(m):
@@ -552,12 +548,6 @@ def save_support(m):
         return bot.send_message(m.chat.id, "یوزرنیم معتبر نبود. مثال: @MySupport")
     set_setting("support", username)
     bot.send_message(m.chat.id, f"✅ پشتیبانی: @{username}")
-
-
-def save_card(m):
-    if m.text:
-        set_setting("card", m.text.strip())
-        bot.send_message(m.chat.id, "✅ ذخیره شد.")
 
 
 def conn_url(m):
@@ -615,10 +605,11 @@ def panel_screen(cid, pid):
     if not row:
         return
     name, per_gb, sid, mb, hours = row
-    count = one("SELECT COUNT(*) FROM plans WHERE panel_id=?", (pid,))[0]
+    plans = q("SELECT gb, price FROM plans WHERE panel_id=? ORDER BY gb", (pid,))[0]
+    listed = "\n".join(f"   • {size(g)}: {p:,} تومان" for g, p in plans) or "   هنوز پلنی نیست"
     url = (server(sid) or ("وصل نیست",))[0]
     bot.send_message(cid, card(f"📦 {html.escape(name)}",
-                               f"🌐 {html.escape(host(url))}\n💎 تعداد پلن: {count}\n"
+                               f"🌐 سرور: {html.escape(host(url))}\n\n💎 <b>پلن‌ها:</b>\n{listed}\n\n"
                                f"✏️ حجم دلخواه: {f'هر گیگ {per_gb:,} تومان' if per_gb else 'خاموش'}\n"
                                f"🧪 تست: {f'{mb_text(mb)} / {hours} ساعت' if mb else 'خاموش'}"),
                      reply_markup=kb(("💎 پلن‌ها و قیمت‌ها", f"a_list:{pid}"),
@@ -685,9 +676,7 @@ def save_per_gb(m, pid):
 
 def admin_click(cid, key, val):
     prompts = {
-        "a_wallet": ("آیدی عددی کاربر را بفرست:", wallet_user),
         "a_support": ("آیدی پشتیبانی را بفرست (مثال: @MySupport):", save_support),
-        "a_card": ("شماره کارت و نام صاحب کارت:", save_card),
         "a_newconn": ("آدرس پنل (مثال: https://panel.example.com:8000):", conn_url),
     }
     if key in prompts:
@@ -704,20 +693,16 @@ def admin_click(cid, key, val):
             return bot.send_message(cid, "اول سرور پنل‌های فروشی که از این استفاده می‌کنند را عوض کن.")
         q("DELETE FROM servers WHERE id=?", (int(val),))
         bot.send_message(cid, "قطع شد.")
-    elif key == "a_tests":
-        tests_admin(cid)
     elif key == "a_test":
-        bot.send_message(cid, "اکانت تست این پنل:", reply_markup=kb(
-            ("✏️ تنظیم حجم و مدت", f"a_tset:{val}"), ("⛔ خاموش کردن", f"a_toff:{val}"),
-            ("♻️ اجازه دوباره به همه", f"a_treset:{val}"), back(f"a_panel:{val}")))
+        test_screen(cid, int(val))
     elif key == "a_tset":
         ask(cid, "حجم تست؟ (مثال: 500 مگ یا 1 گیگ)", save_test_size, int(val))
     elif key == "a_toff":
         q("UPDATE panels SET test_mb=0 WHERE id=?", (int(val),))
-        tests_admin(cid)
+        test_screen(cid, int(val))
     elif key == "a_treset":
         q("DELETE FROM tests WHERE panel_id=?", (int(val),))
-        bot.send_message(cid, "✅ همه می‌توانند دوباره تست بگیرند.")
+        bot.send_message(cid, "✅ همه می‌توانند دوباره تست بگیرند.", reply_markup=kb(back(f"a_test:{val}")))
     elif key == "a_plans":
         rows = q("SELECT id, name FROM panels")[0]
         bot.send_message(cid, card("📦 پلن‌های نمایندگی", "پنل فروشی را انتخاب کن:"), reply_markup=kb(
@@ -769,6 +754,52 @@ def admin_click(cid, key, val):
         q("DELETE FROM plans WHERE panel_id=?", (int(val),))
         q("DELETE FROM panels WHERE id=?", (int(val),))
         bot.send_message(cid, "حذف شد.", reply_markup=kb(back("a_plans")))
+    elif key == "a_card":
+        card_screen(cid)
+    elif key == "a_newcard":
+        ask(cid, "۱ از ۲ ┃ شماره کارت ۱۶ رقمی:", save_card_number, to=back("a_card"))
+    elif key == "a_users":
+        users_screen(cid, int(val or 0))
+    elif key == "a_user":
+        user_screen(cid, int(val))
+    elif key == "a_find":
+        ask(cid, "آیدی عددی کاربر:", find_user, to=back("a_users:0"))
+    elif key == "a_bal":
+        ask(cid, "مبلغ تغییر را بفرست (برای کم کردن: -50000):", wallet_change, int(val),
+            to=back(f"a_user:{val}"))
+    elif key == "a_hist":
+        rows = q("SELECT amount, title, created FROM history WHERE user_id=? ORDER BY id DESC LIMIT 15",
+                 (int(val),))[0]
+        bot.send_message(cid, card("📜 تراکنش‌ها", "\n".join(f"{a:+,} ┃ {t} ┃ {d}" for a, t, d in rows)
+                                   or "تراکنشی نیست."), reply_markup=kb(back(f"a_user:{val}")))
+    elif key == "a_msg":
+        ask(cid, "متن پیام:", message_user, int(val), to=back(f"a_user:{val}"))
+    elif key == "a_block":
+        q("UPDATE users SET blocked=1-COALESCE(blocked,0) WHERE id=? AND id<>?", (int(val), ADMIN_ID))
+        user_screen(cid, int(val))
+    elif key == "a_stats":
+        stats_screen(cid)
+    elif key == "a_receipts":
+        receipts_screen(cid)
+    elif key == "a_broadcast":
+        ask(cid, "متن پیام همگانی را بفرست:", draft_broadcast)
+    elif key == "a_send" and cid in drafts:
+        threading.Thread(target=broadcast, args=(drafts.pop(cid),), daemon=True).start()
+        bot.send_message(cid, "⏳ در حال ارسال...")
+    elif key == "a_cancel":
+        drafts.pop(cid, None)
+        bot.send_message(cid, "لغو شد.")
+    elif key == "a_bk":
+        backup_screen(cid)
+    elif key == "a_backup":
+        send_backup()
+    elif key == "a_auto":
+        set_setting("auto_backup", "0" if setting("auto_backup", "1") == "1" else "1")
+        backup_screen(cid)
+    elif key == "a_restore":
+        ask(cid, "فایل بک‌آپ (.db) را بفرست:", restore_file, to=back("a_bk"))
+    elif key == "a_dorestore":
+        do_restore(cid)
     elif key == "a_orders":
         order_list(cid, "status='done'", (), "a_order")
     elif key == "a_order":
@@ -843,11 +874,17 @@ def send_config(cid, sid, user, title, markup):
     notify(cid, text, reply_markup=markup)
 
 
-def tests_admin(cid):
-    rows = q("SELECT id, name, test_mb, test_hours FROM panels")[0]
-    bot.send_message(cid, "🧪 تست کدام پنل؟" if rows else "اول یک پنل فروشی بساز.", reply_markup=kb(
-        *[(f"{n} ┃ " + (f"{mb_text(mb)} / {h} ساعت" if mb else "خاموش"), f"a_test:{i}")
-          for i, n, mb, h in rows]))
+def test_screen(cid, pid):
+    row = one("SELECT name, test_mb, test_hours FROM panels WHERE id=?", (pid,))
+    if not row:
+        return
+    name, mb, hours = row
+    bot.send_message(cid, card(f"🧪 اکانت تست ┃ {html.escape(name)}",
+                               f"وضعیت: {f'✅ {mb_text(mb)} / {hours} ساعت' if mb else '⛔ خاموش'}"),
+                     reply_markup=kb(("✏️ تنظیم حجم و مدت", f"a_tset:{pid}"),
+                                     ("⛔ خاموش کردن", f"a_toff:{pid}"),
+                                     ("♻️ اجازه دوباره به همه", f"a_treset:{pid}"),
+                                     back(f"a_panel:{pid}")))
 
 
 def save_test_size(m, pid):
@@ -865,7 +902,7 @@ def save_test_hours(m, pid, mb):
     except (ValueError, AssertionError):
         return ask(m.chat.id, "عدد بین ۱ تا ۷۲۰ بفرست.", save_test_hours, pid, mb)
     q("UPDATE panels SET test_mb=?, test_hours=? WHERE id=?", (mb, hours, pid))
-    tests_admin(m.chat.id)
+    test_screen(m.chat.id, pid)
 
 
 # ---------- مدیریت پنل توسط خریدار ----------
@@ -1209,6 +1246,242 @@ def watcher():
     while True:
         time.sleep(900)
         check_usage()
+        try:
+            auto_backup()
+        except Exception as e:
+            print("backup:", e)
+
+
+# ---------- ابزارهای سوپر ادمین ----------
+if "blocked" not in [c[1] for c in q("PRAGMA table_info(users)")[0]]:
+    q("ALTER TABLE users ADD COLUMN blocked INTEGER DEFAULT 0")
+drafts = {}  # پیام همگانی در انتظار تایید
+
+
+def is_blocked(uid):
+    return uid != ADMIN_ID and bool(one("SELECT 1 FROM users WHERE id=? AND blocked=1", (uid,)))
+
+
+def card_info():
+    number_ = setting("card_number")
+    if number_:
+        grouped = " ".join(number_[i:i + 4] for i in range(0, 16, 4))
+        return f"💳 <code>{grouped}</code>\n👤 به نام: <b>{html.escape(setting('card_name'))}</b>"
+    return html.escape(setting("card", os.environ.get("CARD", "شماره کارت تنظیم نشده (حالت تست)")))
+
+
+def card_screen(cid):
+    bot.send_message(cid, card("💳 کارت واریز", card_info()),
+                     reply_markup=kb(("✏️ تغییر کارت", "a_newcard")))
+
+
+def save_card_number(m):
+    digits = (m.text or "").replace(" ", "").replace("-", "")
+    if not (len(digits) == 16 and digits.isdecimal()):
+        return ask(m.chat.id, "شماره کارت باید ۱۶ رقم باشد. دوباره بفرست:", save_card_number,
+                   to=back("a_card"))
+    ask(m.chat.id, "۲ از ۲ ┃ نام صاحب کارت:", save_card_name,
+        "".join(str(int(c)) for c in digits), to=back("a_newcard"))
+
+
+def save_card_name(m, digits):
+    if not m.text:
+        return ask(m.chat.id, "نام را به صورت متن بفرست:", save_card_name, digits, to=back("a_newcard"))
+    set_setting("card_number", digits)
+    set_setting("card_name", m.text.strip()[:60])
+    card_screen(m.chat.id)
+
+
+def users_screen(cid, page=0):
+    total, wallets = one("SELECT COUNT(*), COALESCE(SUM(balance),0) FROM users")
+    rows = q("SELECT id, name, balance FROM users ORDER BY balance DESC, id LIMIT 10 OFFSET ?",
+             (page * 10,))[0]
+    nav = ([("◀️ قبلی", f"a_users:{page - 1}")] if page else []) + (
+        [("بعدی ▶️", f"a_users:{page + 1}")] if (page + 1) * 10 < total else [])
+    bot.send_message(cid, card("👥 کاربران و کیف پول",
+                               f"تعداد کاربران: {total}\n💰 مجموع موجودی کیف‌ها: {wallets:,} تومان"),
+                     reply_markup=kb(*[(f"{n or i} ┃ {b:,} تومان", f"a_user:{i}") for i, n, b in rows],
+                                     *([nav] if nav else []), ("🔍 جستجو با آیدی", "a_find")))
+
+
+def user_screen(cid, uid):
+    row = one("SELECT name, balance, blocked FROM users WHERE id=?", (uid,))
+    if not row:
+        return bot.send_message(cid, "این کاربر ربات را استارت نکرده.", reply_markup=kb(back("a_users:0")))
+    name, money, blocked = row
+    charged = one("SELECT COALESCE(SUM(amount),0) FROM topups WHERE user_id=? AND status='done'", (uid,))[0]
+    orders = q("""SELECT o.id, o.gb, o.price, o.created, p.name, o.status FROM orders o
+                  LEFT JOIN panels p ON p.id=o.panel_id
+                  WHERE o.user_id=? AND o.status IN ('done','deleted') ORDER BY o.id DESC""", (uid,))[0]
+    extra = one("SELECT COALESCE(-SUM(amount),0) FROM history WHERE user_id=? AND title LIKE 'افزایش%'",
+                (uid,))[0]
+    bought = "\n".join(
+        f"• {html.escape(p or 'حذف شده')} ┃ {size(g)} ┃ {pr:,} ┃ {c or '-'}"
+        f"{' (حذف شده)' if st == 'deleted' else ''}" for _, g, pr, c, p, st in orders[:10]) or "خریدی ندارد."
+    bot.send_message(cid, card(f"👤 {html.escape(name or '-')}",
+                               f"🆔 <code>{uid}</code>\n💰 موجودی: <b>{money:,}</b> تومان\n"
+                               f"➕ کل شارژ: {charged:,}\n🛒 کل خرید: {sum(o[2] for o in orders) + extra:,}\n"
+                               f"وضعیت: {'🚫 مسدود' if blocked else '✅ فعال'}\n\n"
+                               f"<b>خریدها:</b>\n{bought}"),
+                     reply_markup=kb(*[(f"💠 جزئیات سفارش #{o[0]}", f"a_order:{o[0]}")
+                                       for o in orders if o[5] == "done"][:5],
+                                     [("💰 تغییر موجودی", f"a_bal:{uid}"), ("📜 تراکنش‌ها", f"a_hist:{uid}")],
+                                     [("✉️ پیام به کاربر", f"a_msg:{uid}"),
+                                      ("✅ رفع مسدودی" if blocked else "🚫 مسدود", f"a_block:{uid}")],
+                                     back("a_users:0")))
+
+
+def find_user(m):
+    try:
+        user_screen(m.chat.id, number(m.text))
+    except ValueError:
+        ask(m.chat.id, "فقط آیدی عددی بفرست.", find_user, to=back("a_users:0"))
+
+
+def message_user(m, uid):
+    if not m.text:
+        return
+    try:
+        notify(uid, f"📩 <b>پیام مدیریت</b>\n\n{html.escape(m.text)}")
+        note = "✅ ارسال شد."
+    except Exception:
+        note = "❌ ارسال نشد (شاید ربات را بلاک کرده)."
+    bot.send_message(m.chat.id, note, reply_markup=kb(back(f"a_user:{uid}")))
+
+
+def stats_screen(cid):
+    now = datetime.now()
+
+    def sales(day_full, day_short):
+        panels = one("""SELECT COUNT(*), COALESCE(SUM(price),0) FROM orders
+                        WHERE status IN ('done','deleted') AND COALESCE(created,'') LIKE ?""", (day_full,))
+        extra = one("""SELECT COALESCE(-SUM(amount),0) FROM history
+                       WHERE title LIKE 'افزایش%' AND created LIKE ?""", (day_short,))[0]
+        return panels[0], panels[1] + extra
+
+    today = sales(now.strftime("%Y-%m-%d") + "%", now.strftime("%m-%d") + "%")
+    total = sales("%", "%")
+    users = one("SELECT COUNT(*) FROM users")[0]
+    active = one("SELECT COUNT(*) FROM orders WHERE status='done'")[0]
+    waiting = one("SELECT COUNT(*) FROM topups WHERE status='review'")[0]
+    tests = one("SELECT COUNT(*) FROM tests")[0]
+    bot.send_message(cid, card("📊 آمار ربات",
+                               f"👥 کاربران: {users}\n💠 پنل‌های فعال: {active}\n🧪 تست‌ها: {tests}\n\n"
+                               f"<b>امروز:</b> {today[0]} پنل ┃ {today[1]:,} تومان\n"
+                               f"<b>کل فروش:</b> {total[0]} پنل ┃ {total[1]:,} تومان\n\n"
+                               f"🧾 رسید در انتظار: {waiting}"),
+                     reply_markup=kb(("🔄 بروزرسانی", "a_stats")))
+
+
+def receipts_screen(cid):
+    rows = q("""SELECT t.id, t.amount, u.name, t.user_id, t.file_id FROM topups t
+                LEFT JOIN users u ON u.id=t.user_id WHERE t.status='review' ORDER BY t.id LIMIT 10""")[0]
+    if not rows:
+        return bot.send_message(cid, "🧾 رسیدی در انتظار نیست.")
+    for tid, amount, name, uid, file_id in rows:
+        text = f"شارژ #{tid}\n{html.escape(name or '-')} (<code>{uid}</code>)\nمبلغ: {amount:,} تومان"
+        markup = kb([("✅ تایید", f"a_ok:{tid}"), ("❌ رد", f"a_no:{tid}")])
+        if file_id:
+            notify_photo(cid, file_id, caption=text, reply_markup=markup)
+        else:
+            bot.send_message(cid, text, reply_markup=markup)
+
+
+def draft_broadcast(m):
+    if not m.text:
+        return ask(m.chat.id, "فقط متن بفرست.", draft_broadcast)
+    drafts[m.chat.id] = m.text
+    bot.send_message(m.chat.id, card("📣 پیش‌نمایش", html.escape(m.text)),
+                     reply_markup=kb([("✅ ارسال به همه", "a_send"), ("❌ لغو", "a_cancel")]))
+
+
+def broadcast(text):
+    sent = failed = 0
+    for (uid,) in q("SELECT id FROM users WHERE COALESCE(blocked,0)=0")[0]:
+        try:
+            notify(uid, html.escape(text))
+            sent += 1
+        except Exception:
+            failed += 1
+        time.sleep(0.05)
+    notify(ADMIN_ID, f"📣 پیام همگانی: {sent} ارسال، {failed} ناموفق.")
+
+
+# ---------- بک‌آپ ----------
+def make_backup():
+    path = f"backup-{datetime.now():%Y%m%d-%H%M}.db"
+    source, target = sqlite3.connect("panel_bot.db"), sqlite3.connect(path)
+    try:
+        source.backup(target)
+    finally:
+        source.close()
+        target.close()
+    return path
+
+
+def send_backup():
+    path = make_backup()
+    try:
+        with open(path, "rb") as f:
+            bot.send_document(ADMIN_ID, f, caption="💾 بک‌آپ ربات\n⚠️ رمزها داخلش هست؛ برای کسی نفرست.")
+    finally:
+        os.remove(path)
+
+
+def auto_backup():
+    today = datetime.now().strftime("%Y-%m-%d")
+    if setting("auto_backup", "1") == "1" and setting("last_backup") != today:
+        send_backup()
+        set_setting("last_backup", today)
+
+
+def backup_screen(cid):
+    auto = setting("auto_backup", "1") == "1"
+    bot.send_message(cid, card("💾 بک‌آپ", f"بک‌آپ خودکار روزانه: {'✅ روشن' if auto else '⛔ خاموش'}"),
+                     reply_markup=kb(("📥 دریافت بک‌آپ الان", "a_backup"), ("📤 بازیابی از فایل", "a_restore"),
+                                     ("⛔ خاموش کردن خودکار" if auto else "✅ روشن کردن خودکار", "a_auto")))
+
+
+def valid_backup(path):
+    try:
+        con = sqlite3.connect(path)
+        try:
+            tables = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            healthy = con.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+        finally:
+            con.close()
+        return healthy and {"users", "panels", "plans", "orders", "settings", "topups"} <= tables
+    except sqlite3.Error:
+        return False
+
+
+def restore_file(m):
+    doc = getattr(m, "document", None)
+    if not doc or doc.file_size > 20 * 1024 * 1024:
+        return ask(m.chat.id, "فایل بک‌آپ (.db) را بفرست.", restore_file, to=back("a_bk"))
+    with open("restore.tmp", "wb") as f:
+        f.write(bot.download_file(bot.get_file(doc.file_id).file_path))
+    if not valid_backup("restore.tmp"):
+        os.remove("restore.tmp")
+        return bot.send_message(m.chat.id, "❌ این فایل بک‌آپ معتبر این ربات نیست.",
+                                reply_markup=kb(back("a_bk")))
+    bot.send_message(m.chat.id, "⚠️ همه اطلاعات فعلی با این فایل جایگزین می‌شود.",
+                     reply_markup=kb([("✅ بازیابی", "a_dorestore"), ("❌ لغو", "a_bk")]))
+
+
+def do_restore(cid):
+    if not os.path.exists("restore.tmp"):
+        return
+    os.replace(make_backup(), "before-restore.db")
+    source, target = sqlite3.connect("restore.tmp"), sqlite3.connect("panel_bot.db")
+    try:
+        source.backup(target)
+    finally:
+        source.close()
+        target.close()
+    os.remove("restore.tmp")
+    notify(cid, "✅ بازیابی شد. ربات تا چند ثانیه دیگر دوباره بالا می‌آید.")
+    threading.Timer(2, os._exit, (0,)).start()  # systemd دوباره اجرا می‌کند
 
 
 @bot.callback_query_handler(func=lambda c: True)
@@ -1216,6 +1489,8 @@ def on_click(c):
     bot.answer_callback_query(c.id)
     cid, uid = c.message.chat.id, c.from_user.id
     add_user(c.from_user)
+    if is_blocked(uid):
+        return
     bot.clear_step_handler_by_chat_id(cid)
     key, _, val = c.data.partition(":")
     clear(cid)
