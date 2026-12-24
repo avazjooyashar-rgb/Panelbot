@@ -504,11 +504,13 @@ def pay(cid, uid, oid):
         return bot.send_message(cid, "ساخت پنل انجام نشد و مبلغ به کیف پولت برگشت.")
     q("UPDATE orders SET status='done', username=?, password=?, created=?, server_id=? WHERE id=?",
       (username, password, datetime.now().strftime("%Y-%m-%d %H:%M"), sid, oid))
-    bot.send_message(cid, f"✅ پنل شما ساخته شد\n\n🌐 {html.escape(server(sid)[0])}/dashboard/\n"
-                          f"👤 <code>{username}</code>\n🔑 <code>{password}</code>\n📦 {gb} گیگ\n\n"
-                          "یوزر و رمز همیشه در «پنل‌های من» هست.",
-                     reply_markup=kb(("📂 رفتن به پنل", f"mine:{oid}")))
-    notify(ADMIN_ID, f"💰 فروش جدید: #{oid} - {gb} گیگ - {price:,} تومان")
+    try:  # مستقیم به صفحه پنل
+        panel_view(cid, uid, oid, note="✅ پنل شما ساخته شد\n\n")
+    except Exception as e:
+        notify(ADMIN_ID, f"نمایش پنل سفارش #{oid} نشد:\n{html.escape(str(e)[:300])}")
+        bot.send_message(cid, f"✅ پنل شما ساخته شد\n\n🌐 {html.escape(server(sid)[0])}/dashboard/\n"
+                              f"👤 <code>{username}</code>\n🔑 <code>{html.escape(password)}</code>",
+                         reply_markup=kb(("📂 رفتن به پنل", f"mine:{oid}")))
 
 
 # ---------- کیف پول ----------
@@ -532,9 +534,6 @@ def topup_receipt(m, amount):
         return ask(m.chat.id, "فقط عکس رسید را بفرست.", topup_receipt, amount, to=back("top"))
     tid = q("INSERT INTO topups(user_id,amount,status,file_id) VALUES(?,?,'review',?)",
             (m.from_user.id, amount, m.photo[-1].file_id))[1]
-    notify_photo(ADMIN_ID, m.photo[-1].file_id,
-                   caption=f"شارژ #{tid}\nکاربر: {m.from_user.id}\nمبلغ: {amount:,} تومان",
-                   reply_markup=kb(("✅ تایید", f"a_ok:{tid}"), ("❌ رد", f"a_no:{tid}")))
     bot.send_message(m.chat.id, "رسید ثبت شد، منتظر تایید باش ⏳", reply_markup=kb(HOME))
 
 
@@ -1005,7 +1004,7 @@ def is_online(user):
     return datetime.now(timezone.utc) - seen < timedelta(minutes=3)
 
 
-def panel_view(cid, uid, oid):
+def panel_view(cid, uid, oid, note=""):
     o = my_order(oid, uid)
     if not o:
         return
@@ -1021,11 +1020,12 @@ def panel_view(cid, uid, oid):
     state = {"active": "🟢 فعال", "disabled": "🔴 غیرفعال",
              "limited": "🟠 حجم تمام شده"}.get(a.get("status"), "❔ نامشخص")
     url = server(o["sid"])[0]
-    text = (f"💠 <b>{html.escape(o['name'] or 'پنل')}</b>\n{LINE}\n"
+    text = note + (f"💠 <b>{html.escape(o['name'] or 'پنل')}</b>\n{LINE}\n"
             f"👤 یوزر: <code>{o['user']}</code>\n"
             + (f"🔑 رمز: <code>{html.escape(o['password'])}</code>\n" if o["password"]
                else "🔑 رمز: با «رمز جدید» ساخته و نمایش داده می‌شود\n")
-            + f"📡 وضعیت: {state}\n\n"
+            + f"🌐 {html.escape(url)}/dashboard/\n"
+            f"📡 وضعیت: {state}\n\n"
             + (f"📊 مصرف: {used:.1f} از {limit:.0f} گیگ\n"
                f"🔋 باقی‌مانده: {max(0, limit - used):.1f} گیگ" if limit else f"📊 مصرف: {used:.1f} گیگ")
             + f"\n\n{counts}\n📅 خرید: {o['created'] or '-'}\n{LINE}")
@@ -1116,7 +1116,6 @@ def add_volume(cid, uid, oid, gb, price):
         q("UPDATE orders SET gb=gb+?, warned=0 WHERE id=?", (gb, oid))
         record(uid, -price, f"افزایش حجم {size(gb)}")
     bot.send_message(cid, f"✅ {size(gb)} اضافه شد.", reply_markup=kb(back(f"mine:{oid}")))
-    notify(ADMIN_ID, f"💰 افزایش حجم سفارش #{oid}: {size(gb)} - {price:,} تومان")
 
 
 wizard = {}  # (چت) -> اطلاعات کاربر در حال ساخت
