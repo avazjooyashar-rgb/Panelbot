@@ -33,7 +33,7 @@ LINE = "━━━━━━━━━━━━━━━━━━━━"
 ADMIN_BUTTONS = {
     "📦 پلن‌های نمایندگی": "a_plans",
     "👥 کاربران و کیف پول": "a_users", "🗂 پنل‌های مشتریان": "a_orders",
-    "📊 آمار": "a_stats", "🧾 مدریت پرداختی‌ها": "a_receipts",
+    "📊 آمار": "a_stats", "💰 مدیریت پرداختی‌ها": "a_payments",
     "📣 پیام همگانی": "a_broadcast", "🎧 تنظیم پشتیبانی": "a_support",
     "💳 شماره کارت": "a_card", "🔌 اتصال پنل": "a_connect",
     "💾 بک‌آپ": "a_bk",
@@ -56,7 +56,45 @@ def delete(cid, mid):
         pass
 
 
+ADMIN_ROOTS = {"a_plans", "a_users", "a_orders", "a_stats", "a_payments", "a_broadcast",
+               "a_support", "a_card", "a_connect", "a_bk", "a_send", "a_cancel"}
+
+
+def admin_parent(key, val):
+    if key in ADMIN_ROOTS:
+        return "a_home"
+    first = val.split("-")[0]
+    for keys, target in (
+        (("a_panel", "a_new", "a_use", "a_role", "a_del2"), "a_plans"),
+        (("a_list", "a_set", "a_pg", "a_test"), f"a_panel:{first}"),
+        (("a_pl", "a_other", "a_dp"), f"a_list:{first}"),
+        (("a_tset", "a_toff", "a_treset"), f"a_test:{first}"),
+        (("a_ren", "a_del", "a_change"), f"a_set:{first}"),
+        (("a_newcard",), "a_card"), (("a_user", "a_find"), "a_users:0"),
+        (("a_bal", "a_hist", "a_msg", "a_block"), f"a_user:{first}"),
+        (("a_order",), "a_orders"), (("a_server", "a_newconn", "a_off"), "a_connect"),
+        (("a_backup", "a_auto", "a_restore", "a_dorestore"), "a_bk"),
+        (("a_pays", "a_receipt", "a_ok", "a_no"), "a_payments"),
+    ):
+        if key in keys:
+            return target
+    return "a_home"
+
+
+def with_back(markup, target):
+    markup = markup or InlineKeyboardMarkup()
+    rows = getattr(markup, "keyboard", [])
+    if not any("بازگشت" in b.text or "منوی" in b.text for row in rows for b in row):
+        label = "🏠 منوی مدیریت" if target == "a_home" else "🔙 بازگشت"
+        markup.row(Btn(label, callback_data=target))
+    return markup
+
+
 def send(chat_id, *args, **kwargs):
+    target = getattr(current, "admin_back", None)
+    if (target and chat_id == current.cid
+            and not isinstance(kwargs.get("reply_markup"), ReplyKeyboardMarkup)):
+        kwargs["reply_markup"] = with_back(kwargs.get("reply_markup"), target)
     msg = notify(chat_id, *args, **kwargs)
     if isinstance(kwargs.get("reply_markup"), ReplyKeyboardMarkup):
         # پیام حامل کیبورد پایین فقط وقتی کیبورد جدید می‌آید پاک می‌شود
@@ -73,6 +111,7 @@ bot.send_message = send
 
 def clear(cid):
     current.cid = cid
+    current.admin_back = None
     for mid in screens.pop(cid, []):
         delete(cid, mid)
 
@@ -289,16 +328,17 @@ def main_menu(uid):
 
 def ask(chat_id, text, handler, *args, to=None):
     msg = bot.send_message(chat_id, text, reply_markup=kb(to) if to else None)
-    bot.register_next_step_handler(msg, step, handler, args)
+    bot.register_next_step_handler(msg, step, handler, args, getattr(current, "admin_back", None))
 
 
-def step(m, handler, args):
+def step(m, handler, args, admin_back=None):
     # اگر وسط کار دکمه منو یا /start زده شد، همان اجرا شود
     if m.text and (m.text.startswith("/") or m.text in MENU):
         return on_menu(m)
     if is_blocked(m.from_user.id):
         return
     clear(m.chat.id)
+    current.admin_back = admin_back
     handler(m, *args)
     delete(m.chat.id, m.message_id)
 
@@ -383,7 +423,8 @@ def help_menu(cid):
 def order_list(cid, where, args, key):
     rows = q(f"SELECT id, username, gb FROM orders WHERE {where} ORDER BY id DESC LIMIT 30", args)[0]
     if not rows:
-        return bot.send_message(cid, "هنوز پنلی ثبت نشده.", reply_markup=kb(HOME))
+        return bot.send_message(cid, "هنوز پنلی ثبت نشده.",
+                                reply_markup=kb(HOME) if key == "mine" else None)
     bot.send_message(cid, card("📂 پنل‌های من" if key == "mine" else "🗂 پنل‌های مشتریان",
                                f"تعداد: {len(rows)}\n👇 برای دیدن جزئیات روی پنل بزن"),
                      reply_markup=kb(*[(f"💠 {u} ┃ {size(gb)}", f"{key}:{i}") for i, u, gb in rows],
@@ -515,7 +556,7 @@ def review(tid, approve):
         record(uid, amount, "شارژ کیف پول")
     bot.send_message(uid, f"✅ کیف پولت {amount:,} تومان شارژ شد." if approve
                      else "❌ رسید شارژ تایید نشد.")
-    notify(ADMIN_ID, f"شارژ #{tid} {'تایید' if approve else 'رد'} شد.")
+    bot.send_message(ADMIN_ID, f"شارژ #{tid} {'تایید' if approve else 'رد'} شد.")
 
 
 # ---------- سوپر ادمین ----------
@@ -675,6 +716,10 @@ def save_per_gb(m, pid):
 
 
 def admin_click(cid, key, val):
+    if key == "a_home":
+        current.admin_back = None
+        return admin_menu(cid)
+    current.admin_back = admin_parent(key, val)
     prompts = {
         "a_support": ("آیدی پشتیبانی را بفرست (مثال: @MySupport):", save_support),
         "a_newconn": ("آدرس پنل (مثال: https://panel.example.com:8000):", conn_url),
@@ -779,8 +824,12 @@ def admin_click(cid, key, val):
         user_screen(cid, int(val))
     elif key == "a_stats":
         stats_screen(cid)
-    elif key == "a_receipts":
-        receipts_screen(cid)
+    elif key == "a_payments":
+        payments_screen(cid)
+    elif key == "a_pays":
+        payments_list(cid, val)
+    elif key == "a_receipt":
+        receipt_screen(cid, int(val))
     elif key == "a_broadcast":
         ask(cid, "متن پیام همگانی را بفرست:", draft_broadcast)
     elif key == "a_send" and cid in drafts:
@@ -1373,18 +1422,46 @@ def stats_screen(cid):
                      reply_markup=kb(("🔄 بروزرسانی", "a_stats")))
 
 
-def receipts_screen(cid):
-    rows = q("""SELECT t.id, t.amount, u.name, t.user_id, t.file_id FROM topups t
-                LEFT JOIN users u ON u.id=t.user_id WHERE t.status='review' ORDER BY t.id LIMIT 10""")[0]
-    if not rows:
-        return bot.send_message(cid, "🧾 رسیدی در انتظار نیست.")
-    for tid, amount, name, uid, file_id in rows:
-        text = f"شارژ #{tid}\n{html.escape(name or '-')} (<code>{uid}</code>)\nمبلغ: {amount:,} تومان"
-        markup = kb([("✅ تایید", f"a_ok:{tid}"), ("❌ رد", f"a_no:{tid}")])
-        if file_id:
-            notify_photo(cid, file_id, caption=text, reply_markup=markup)
-        else:
-            bot.send_message(cid, text, reply_markup=markup)
+def payments_screen(cid):
+    def stat(status):
+        return one("SELECT COUNT(*), COALESCE(SUM(amount),0) FROM topups WHERE status=?", (status,))
+
+    waiting, done, rejected = stat("review"), stat("done"), stat("rejected")
+    bot.send_message(cid, card("💰 مدیریت پرداختی‌ها",
+                               f"⏳ در انتظار: {waiting[0]} ┃ {waiting[1]:,} تومان\n"
+                               f"✅ تایید شده: {done[0]} ┃ {done[1]:,} تومان\n"
+                               f"❌ رد شده: {rejected[0]} ┃ {rejected[1]:,} تومان"),
+                     reply_markup=kb((f"⏳ در انتظار ({waiting[0]})", "a_pays:review"),
+                                     [("✅ تایید شده", "a_pays:done"), ("❌ رد شده", "a_pays:rejected")]))
+
+
+def payments_list(cid, status):
+    title = {"review": "⏳ در انتظار", "done": "✅ تایید شده", "rejected": "❌ رد شده"}[status]
+    order = "ASC" if status == "review" else "DESC"
+    rows = q(f"""SELECT t.id, t.amount, u.name, t.user_id FROM topups t
+                 LEFT JOIN users u ON u.id=t.user_id WHERE t.status=? ORDER BY t.id {order} LIMIT 15""",
+             (status,))[0]
+    bot.send_message(cid, card(title, "برای دیدن رسید بزن:" if rows else "موردی نیست."),
+                     reply_markup=kb(*[(f"#{t} ┃ {n or u} ┃ {a:,}", f"a_receipt:{t}")
+                                       for t, a, n, u in rows]))
+
+
+def receipt_screen(cid, tid):
+    row = one("""SELECT t.amount, t.status, t.file_id, t.user_id, u.name FROM topups t
+                 LEFT JOIN users u ON u.id=t.user_id WHERE t.id=?""", (tid,))
+    if not row:
+        return
+    amount, status, file_id, uid, name = row
+    state = {"review": "⏳ در انتظار", "done": "✅ تایید شده", "rejected": "❌ رد شده"}.get(status, status)
+    text = (f"شارژ #{tid}\n👤 {html.escape(name or '-')} (<code>{uid}</code>)\n"
+            f"💰 {amount:,} تومان\n{state}")
+    buttons = [[("✅ تایید", f"a_ok:{tid}"), ("❌ رد", f"a_no:{tid}")]] if status == "review" else []
+    markup = with_back(kb(*buttons), f"a_pays:{status}")
+    if file_id:
+        msg = notify_photo(cid, file_id, caption=text, reply_markup=markup)
+        screens.setdefault(cid, []).append(msg.message_id)
+    else:
+        bot.send_message(cid, text, reply_markup=markup)
 
 
 def draft_broadcast(m):
@@ -1496,6 +1573,8 @@ def on_click(c):
     clear(cid)
     # رسید پرداخت و کیوآر کاربر پاک نمی‌شوند
     if not getattr(c.message, "photo", None):
+        delete(cid, c.message.message_id)
+    if key in ("a_ok", "a_no") and uid == ADMIN_ID:
         delete(cid, c.message.message_id)
     if key == "home":
         wizard.pop(cid, None)
