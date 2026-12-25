@@ -29,6 +29,7 @@ SUPER = "👑 سوپر ادمین"
 USER_MODE = "👤 حالت کاربر"
 TEST = "🧪 اکانت تست"
 HELP = "📖 راهنما"
+ACCOUNT = "👤 حساب کاربری"
 LINE = "━━━━━━━━━━━━━━━━━━━━"
 ADMIN_BUTTONS = {
     "📦 پلن‌های نمایندگی": "a_plans",
@@ -38,7 +39,7 @@ ADMIN_BUTTONS = {
     "💳 شماره کارت": "a_card", "🔌 اتصال پنل": "a_connect",
     "📢 عضویت اجباری": "a_join", "💾 بک‌آپ": "a_bk",
 }
-MENU = {HELP, TEST, BUY, WALLET, MINE, SUPPORT, SUPER, USER_MODE, *ADMIN_BUTTONS}
+MENU = {ACCOUNT, HELP, TEST, BUY, WALLET, MINE, SUPPORT, SUPER, USER_MODE, *ADMIN_BUTTONS}
 bot = telebot.TeleBot(BOT_TOKEN, parse_mode="HTML")
 pending = {}  # پنل در حال ساخت
 
@@ -195,8 +196,13 @@ def set_setting(key, value):
     q("INSERT OR REPLACE INTO settings VALUES(?,?)", (key, value))
 
 
+if "joined" not in [c[1] for c in q("PRAGMA table_info(users)")[0]]:
+    q("ALTER TABLE users ADD COLUMN joined TEXT")
+
+
 def add_user(user):
-    q("INSERT OR IGNORE INTO users(id) VALUES(?)", (user.id,))
+    q("INSERT OR IGNORE INTO users(id,joined) VALUES(?,?)",
+      (user.id, datetime.now().strftime("%Y-%m-%d")))
     q("UPDATE users SET name=? WHERE id=?", (user.username or user.first_name, user.id))
 
 
@@ -320,6 +326,7 @@ def main_menu(uid):
     m.add(BUY)
     m.add(TEST, MINE)
     m.add(WALLET)
+    m.add(ACCOUNT)
     m.add(HELP, SUPPORT)
     if uid == ADMIN_ID:
         m.add(SUPER)
@@ -359,6 +366,8 @@ def on_menu(m):
         buy_menu(cid)
     elif text == TEST:
         make_tests(cid, uid)
+    elif text == ACCOUNT:
+        account_menu(cid, uid)
     elif text == HELP:
         help_menu(cid)
     elif text == WALLET:
@@ -398,6 +407,28 @@ def wallet_menu(cid, uid):
                                f"💰 موجودی: <b>{balance(uid):,}</b> تومان\n"
                                f"📂 پنل‌های فعال: {count}\n🆔 شناسه: <code>{uid}</code>"),
                      reply_markup=kb(("➕ افزایش موجودی", "top"), ("📜 تاریخچه تراکنش‌ها", "hist"), HOME))
+
+
+def account_menu(cid, uid):
+    name, money, joined = one("SELECT name, balance, joined FROM users WHERE id=?", (uid,))
+    count, volume, paid = one("""SELECT COUNT(*), COALESCE(SUM(gb),0), COALESCE(SUM(price),0)
+                                 FROM orders WHERE user_id=? AND status='done'""", (uid,))
+    charged = one("SELECT COALESCE(SUM(amount),0) FROM topups WHERE user_id=? AND status='done'", (uid,))[0]
+    waiting = one("SELECT COUNT(*) FROM topups WHERE user_id=? AND status='review'", (uid,))[0]
+    level = "💎 ویژه" if count >= 5 else "🥇 فعال" if count >= 1 else "🌱 تازه‌وارد"
+    bot.send_message(cid, card("👤 حساب کاربری من",
+        f"🙋 نام: <b>{html.escape(name or '-')}</b>\n"
+        f"🆔 شناسه: <code>{uid}</code>\n"
+        f"🏅 سطح: {level}\n"
+        f"📅 عضویت: {joined or '-'}\n\n"
+        f"💰 موجودی: <b>{money:,}</b> تومان\n"
+        f"➕ مجموع شارژ: {charged:,} تومان\n"
+        f"⏳ رسید در انتظار: {waiting}\n\n"
+        f"💠 پنل‌های فعال: <b>{count}</b>\n"
+        f"📦 مجموع حجم: {size(volume) if volume else '۰ گیگ'}\n"
+        f"🛒 ارزش خرید پنل‌ها: {paid:,} تومان"),
+        reply_markup=kb([("👛 کیف پول", "wallet"), ("📂 پنل‌های من", "list")],
+                        ("📜 تاریخچه تراکنش‌ها", "hist"), HOME))
 
 
 def history_menu(cid, uid):
