@@ -426,9 +426,7 @@ def account_menu(cid, uid):
         f"⏳ رسید در انتظار: {waiting}\n\n"
         f"💠 پنل‌های فعال: <b>{count}</b>\n"
         f"📦 مجموع حجم: {size(volume) if volume else '۰ گیگ'}\n"
-        f"🛒 ارزش خرید پنل‌ها: {paid:,} تومان"),
-        reply_markup=kb([("👛 کیف پول", "wallet"), ("📂 پنل‌های من", "list")],
-                        ("📜 تاریخچه تراکنش‌ها", "hist"), HOME))
+        f"🛒 ارزش خرید پنل‌ها: {paid:,} تومان"), reply_markup=kb(HOME))
 
 
 def history_menu(cid, uid):
