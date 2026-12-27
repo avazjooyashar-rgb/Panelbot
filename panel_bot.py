@@ -1,15 +1,21 @@
 """ربات فروش پنل نمایندگی PasarGuard
 pip install pyTelegramBotAPI requests "qrcode[pil]"
 """
+import hashlib
+import hmac
 import html
 import io
 import os
+import re
 import secrets
+import socket
 import sqlite3
 import string
 import threading
 import time
 from datetime import datetime, timedelta, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, urlparse
 
 import requests
 import telebot
@@ -36,7 +42,7 @@ ADMIN_BUTTONS = {
     "👥 کاربران و کیف پول": "a_users", "🗂 پنل‌های مشتریان": "a_orders",
     "📊 آمار": "a_stats", "💰 مدیریت پرداختی‌ها": "a_payments",
     "📣 پیام همگانی": "a_broadcast", "🎧 تنظیم پشتیبانی": "a_support",
-    "💳 شماره کارت": "a_card", "🔌 اتصال پنل": "a_connect",
+    "🤖 تایید خودکار": "a_sms", "💳 شماره کارت": "a_card", "🔌 اتصال پنل": "a_connect",
     "📢 عضویت اجباری": "a_join", "💾 بک‌آپ": "a_bk",
 }
 MENU = {ACCOUNT, HELP, TEST, BUY, WALLET, MINE, SUPPORT, SUPER, USER_MODE, *ADMIN_BUTTONS}
@@ -58,7 +64,7 @@ def delete(cid, mid):
 
 
 ADMIN_ROOTS = {"a_plans", "a_users", "a_orders", "a_stats", "a_payments", "a_broadcast",
-               "a_support", "a_card", "a_connect", "a_bk", "a_send", "a_cancel", "a_join", "a_btn"}
+               "a_support", "a_card", "a_connect", "a_bk", "a_send", "a_cancel", "a_join", "a_btn", "a_sms"}
 
 
 def admin_parent(key, val):
@@ -71,7 +77,7 @@ def admin_parent(key, val):
         (("a_pl", "a_other", "a_dp"), f"a_list:{first}"),
         (("a_tset", "a_toff", "a_treset"), f"a_test:{first}"),
         (("a_ren", "a_del", "a_change"), f"a_set:{first}"),
-        (("a_jadd", "a_jdel"), "a_join"), (("a_newcard",), "a_card"), (("a_user", "a_find"), "a_users:0"),
+        (("a_smstoggle", "a_smskey"), "a_sms"), (("a_jadd", "a_jdel"), "a_join"), (("a_newcard",), "a_card"), (("a_user", "a_find"), "a_users:0"),
         (("a_bal", "a_hist", "a_msg", "a_block"), f"a_user:{first}"),
         (("a_order",), "a_orders"), (("a_server", "a_newconn", "a_off"), "a_connect"),
         (("a_backup", "a_auto", "a_restore", "a_dorestore"), "a_bk"),
@@ -189,6 +195,10 @@ if "file_id" not in [c[1] for c in q("PRAGMA table_info(topups)")[0]]:
 
 if "order_id" not in [c[1] for c in q("PRAGMA table_info(topups)")[0]]:
     q("ALTER TABLE topups ADD COLUMN order_id INTEGER")
+
+
+if "created" not in [c[1] for c in q("PRAGMA table_info(topups)")[0]]:
+    q("ALTER TABLE topups ADD COLUMN created INTEGER")
 
 
 def setting(key, default=""):
@@ -563,9 +573,9 @@ def topup_amount(m):
 
 
 def start_topup(cid, amount):
-    ask(cid, card("💳 واریز", f"💰 مبلغ: <b>{amount:,}</b> تومان\n\n{card_info()}\n\n"
-                             "📸 بعد از واریز، عکس رسید را بفرست."),
-        topup_receipt, amount, to=back("top"), copy=setting("card_number"))
+    tid, due = new_payment(cid, amount)
+    ask(cid, card("💳 واریز", pay_text(due)), topup_receipt, tid, to=back("top"),
+        copy=setting("card_number"))
 
 
 def pay_by_card(cid, uid, oid):
@@ -574,28 +584,30 @@ def pay_by_card(cid, uid, oid):
     if not row:
         return
     gb, price, pid = row
-    ask(cid, card("💳 کارت به کارت", f"📦 پنل {size(gb)}\n💰 مبلغ: <b>{price:,}</b> تومان\n\n{card_info()}\n\n"
-                                    "📸 بعد از واریز، عکس رسید را بفرست.\n"
-                                    "✅ با تایید رسید، پنل خودکار ساخته می‌شود."),
-        topup_receipt, price, oid, to=back(f"p:{pid}"), copy=setting("card_number"))
+    tid, due = new_payment(uid, price, oid)
+    ask(cid, card("💳 کارت به کارت", f"📦 پنل {size(gb)}\n{pay_text(due)}\n\n"
+                                    "✅ بعد از تایید، پنل خودکار ساخته می‌شود."),
+        topup_receipt, tid, to=back(f"p:{pid}"), copy=setting("card_number"))
 
 
-def topup_receipt(m, amount, order_id=None):
+def topup_receipt(m, tid):
     if not m.photo:
-        return ask(m.chat.id, "فقط عکس رسید را بفرست.", topup_receipt, amount, order_id,
-                   to=back("wallet"))
-    q("INSERT INTO topups(user_id,amount,status,file_id,order_id) VALUES(?,?,'review',?,?)",
-      (m.from_user.id, amount, m.photo[-1].file_id, order_id))
-    bot.send_message(m.chat.id, "رسید ثبت شد، منتظر تایید باش ⏳", reply_markup=kb(HOME))
+        return ask(m.chat.id, "فقط عکس رسید را بفرست.", topup_receipt, tid, to=back("wallet"))
+    if q("UPDATE topups SET status='review', file_id=? WHERE id=? AND user_id=? AND status='waiting'",
+         (m.photo[-1].file_id, tid, m.from_user.id))[2]:
+        note = "رسید ثبت شد، منتظر تایید باش ⏳"
+    else:
+        note = "این پرداخت قبلاً ثبت یا تایید شده است ✅"
+    bot.send_message(m.chat.id, note, reply_markup=kb(HOME))
 
 
-def review(tid, approve):
+def review(tid, approve, auto=False):
     status = "done" if approve else "rejected"
     con = sqlite3.connect("panel_bot.db", timeout=20)
     try:
         with con:  # تایید و واریز در یک تراکنش
-            if not con.execute("UPDATE topups SET status=? WHERE id=? AND status='review'",
-                               (status, tid)).rowcount:
+            if not con.execute("UPDATE topups SET status=? WHERE id=? AND status IN ('review', ?)",
+                               (status, tid, "waiting" if auto else "review")).rowcount:
                 return
             uid, amount, order_id = con.execute(
                 "SELECT user_id, amount, order_id FROM topups WHERE id=?", (tid,)).fetchone()
@@ -607,7 +619,8 @@ def review(tid, approve):
         record(uid, amount, "شارژ کیف پول")
     bot.send_message(uid, f"✅ کیف پولت {amount:,} تومان شارژ شد." if approve
                      else "❌ رسید شارژ تایید نشد.")
-    bot.send_message(ADMIN_ID, f"شارژ #{tid} {'تایید' if approve else 'رد'} شد.")
+    if not auto:
+        bot.send_message(ADMIN_ID, f"شارژ #{tid} {'تایید' if approve else 'رد'} شد.")
     if approve and order_id:
         pay(uid, uid, order_id)  # اگر نشد، مبلغ در کیف پول می‌ماند
 
@@ -901,6 +914,14 @@ def admin_click(cid, key, val):
     elif key == "a_jdel":
         q("DELETE FROM channels WHERE username=?", (val,))
         join_screen(cid)
+    elif key == "a_sms":
+        sms_screen(cid)
+    elif key == "a_smstoggle":
+        set_setting("sms_on", "0" if auto_on() else "1")
+        sms_screen(cid)
+    elif key == "a_smskey":
+        set_setting("sms_key", secrets.token_urlsafe(24))
+        sms_screen(cid)
     elif key == "a_bk":
         backup_screen(cid)
     elif key == "a_backup":
@@ -1822,6 +1843,164 @@ def faq_answer(cid, index):
     bot.send_message(cid, card(question, answer), reply_markup=markup)
 
 
+# ---------- تایید خودکار کارت به کارت (پیامک از ماکرودروید) ----------
+q("CREATE TABLE IF NOT EXISTS sms(hash TEXT PRIMARY KEY, created INTEGER)")
+SMS_PORT = int(os.environ.get("SMS_PORT", "8787"))
+MATCH_WINDOW = 3600  # مهلت واریز: یک ساعت
+
+
+def auto_on():
+    return setting("sms_on", "0") == "1"
+
+
+def sms_key():
+    if not setting("sms_key"):
+        set_setting("sms_key", secrets.token_urlsafe(24))
+    return setting("sms_key")
+
+
+def new_payment(uid, amount, order_id=None):
+    """یک پرداخت در انتظار می‌سازد؛ در حالت خودکار مبلغ یکتا می‌شود"""
+    with lock:
+        due = amount
+        if auto_on():
+            used = {r[0] for r in q("SELECT amount FROM topups WHERE created>?",
+                                    (int(time.time()) - 2 * MATCH_WINDOW,))[0]}
+            free = [amount + i for i in range(1, 1000) if amount + i not in used]
+            due = secrets.choice(free) if free else amount
+        tid = q("INSERT INTO topups(user_id,amount,status,order_id,created) VALUES(?,?,'waiting',?,?)",
+                (uid, due, order_id, int(time.time())))[1]
+    return tid, due
+
+
+def pay_text(due):
+    text = f"💰 مبلغ: <b>{due:,}</b> تومان\n💱 معادل: <code>{due * 10}</code> ریال\n\n{card_info()}\n\n"
+    if auto_on():
+        return text + ("⚠️ <b>دقیقاً همین مبلغ</b> را واریز کن تا خودکار تایید شود.\n"
+                       "⏱ مهلت: یک ساعت. اگر تا ۵ دقیقه تایید نشد، عکس رسید را بفرست.")
+    return text + "📸 بعد از واریز، عکس رسید را بفرست."
+
+
+def deposit_rial(text):
+    clean = "".join(c for c in text if c not in "\u200e\u200f\u202a\u202b\u202c\u2066\u2067\u2068\u2069")
+    # فقط خطی که واریز است (علامت +)؛ مانده حساب نادیده گرفته می‌شود
+    found = re.search(r"^\s*(?:\+\s*([\d,٬]+)|([\d,٬]+)\s*\+)\s*$", clean, re.M)
+    if not found:
+        return None
+    return int((found.group(1) or found.group(2)).replace(",", "").replace("٬", ""))
+
+
+def handle_sms(text):
+    if not auto_on():
+        return "off"
+    rial = deposit_rial(text)
+    if not rial or rial % 10:
+        return "ignored"
+    digest = hashlib.sha256(" ".join(text.split()).encode()).hexdigest()
+    if not q("INSERT OR IGNORE INTO sms VALUES(?,?)", (digest, int(time.time())))[2]:
+        return "duplicate"
+    rows = q("""SELECT id FROM topups WHERE amount=? AND status IN ('waiting','review') AND created>?""",
+             (rial // 10, int(time.time()) - MATCH_WINDOW))[0]
+    result = "no match"
+    if len(rows) == 1:
+        review(rows[0][0], True, auto=True)
+        result = f"approved #{rows[0][0]}"
+    set_setting("sms_last", f"{datetime.now():%m-%d %H:%M} ┃ {rial // 10:,} تومان ┃ {result}")
+    return result
+
+
+class SmsHandler(BaseHTTPRequestHandler):
+    timeout = 15
+
+    def reply(self, code, text):
+        self.send_response(code)
+        self.end_headers()
+        self.wfile.write(text.encode())
+
+    def serve(self):
+        url = urlparse(self.path)
+        given = parse_qs(url.query).get("key", [""])[0]
+        if not hmac.compare_digest(given.encode(), sms_key().encode()):
+            return self.reply(403, "forbidden")
+        try:
+            if url.path == "/ping":
+                set_setting("last_ping", str(int(time.time())))
+                return self.reply(200, "ok")
+            if url.path == "/sms" and self.command == "POST":
+                length = int(self.headers.get("Content-Length", 0))
+                if not 0 < length <= 4096:
+                    return self.reply(400, "bad size")
+                return self.reply(200, handle_sms(self.rfile.read(length).decode("utf-8", "replace")))
+            self.reply(404, "not found")
+        except Exception as e:
+            print("sms:", e)
+            self.reply(500, "error")
+
+    do_GET = do_POST = serve
+
+    def log_message(self, *args):  # کلید در لاگ ثبت نشود
+        pass
+
+
+def phone_alive():
+    return time.time() - int(setting("last_ping", "0")) < 900
+
+
+def check_phone():
+    if not auto_on() or setting("last_ping", "0") == "0":
+        return
+    alerted = setting("phone_alerted") == "1"
+    if not phone_alive() and not alerted:
+        set_setting("phone_alerted", "1")
+        notify(ADMIN_ID, "⚠️ گوشی بیش از ۱۵ دقیقه است خبری نداده. ماکرودروید و اینترنت را بررسی کن.")
+    elif phone_alive() and alerted:
+        set_setting("phone_alerted", "0")
+        notify(ADMIN_ID, "✅ گوشی دوباره وصل شد.")
+
+
+def start_sms_server():
+    try:
+        httpd = ThreadingHTTPServer(("0.0.0.0", SMS_PORT), SmsHandler)
+    except OSError as e:
+        return print("sms server:", e)
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+
+    def monitor():
+        while True:
+            time.sleep(60)
+            try:
+                check_phone()
+            except Exception as e:
+                print("phone check:", e)
+
+    threading.Thread(target=monitor, daemon=True).start()
+
+
+def server_ip():
+    probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        probe.connect(("8.8.8.8", 80))
+        return probe.getsockname()[0]
+    except OSError:
+        return "IP_SERVER"
+    finally:
+        probe.close()
+
+
+def sms_screen(cid):
+    base, key = f"http://{server_ip()}:{SMS_PORT}", sms_key()
+    seen = setting("last_ping", "0")
+    phone = "🟢 وصل" if phone_alive() else ("🔴 قطع" if seen != "0" else "⚪ هنوز خبری نرسیده")
+    bot.send_message(cid, card("🤖 تایید خودکار",
+        f"وضعیت: {'✅ روشن' if auto_on() else '⛔ خاموش'}\n📱 گوشی: {phone}\n"
+        f"📩 آخرین پیامک: {setting('sms_last', '-')}\n\n"
+        f"<b>آدرس ارسال پیامک (POST):</b>\n<pre>{base}/sms?key={key}</pre>\n"
+        f"<b>آدرس پینگ (GET هر ۵ دقیقه):</b>\n<pre>{base}/ping?key={key}</pre>\n"
+        "این آدرس‌ها را به کسی نده."),
+        reply_markup=kb(("⛔ خاموش کردن" if auto_on() else "✅ روشن کردن", "a_smstoggle"),
+                        ("🔄 بروزرسانی", "a_sms"), ("🔑 ساخت کلید جدید", "a_smskey")))
+
+
 @bot.callback_query_handler(func=lambda c: True)
 def on_click(c):
     bot.answer_callback_query(c.id)
@@ -1891,4 +2070,5 @@ def on_click(c):
 
 
 threading.Thread(target=watcher, daemon=True).start()
+start_sms_server()
 bot.infinity_polling()
