@@ -629,8 +629,17 @@ def review(tid, approve, auto=False):
         con.close()
     if approve:
         record(uid, amount, "شارژ کیف پول")
-    bot.send_message(uid, f"✅ کیف پولت {amount:,} تومان شارژ شد." if approve
-                     else "❌ رسید شارژ تایید نشد.")
+    mid = one("SELECT msg_id FROM topups WHERE id=?", (tid,))[0]
+    if mid:  # فاکتور پرداخت‌شده از صفحه مشتری پاک شود
+        if mid in screens.get(uid, []):
+            bot.clear_step_handler_by_chat_id(uid)
+        delete(uid, mid)
+    if approve:
+        bot.send_message(uid, card("✅ پرداخت موفق",
+                                   f"💵 مبلغ: <b>{amount:,}</b> تومان\n👛 موجودی: <b>{balance(uid):,}</b> تومان"),
+                         reply_markup=None if order_id else kb(("🛒 خرید پنل", "buy"), HOME))
+    else:
+        bot.send_message(uid, "❌ رسید شارژ تایید نشد.", reply_markup=kb(HOME))
     if not auto:
         bot.send_message(ADMIN_ID, f"شارژ #{tid} {'تایید' if approve else 'رد'} شد.")
     if approve and order_id:
@@ -2061,6 +2070,10 @@ def new_payment(uid, amount, order_id=None):
     return tid, due
 
 
+if "msg_id" not in [c[1] for c in q("PRAGMA table_info(topups)")[0]]:
+    q("ALTER TABLE topups ADD COLUMN msg_id INTEGER")
+
+
 def invoice_screen(uid, tid, due, subject, requested, off=0):
     """فاکتور کارت به کارت؛ مبلغ و شماره کارت با لمس کپی می‌شوند"""
     number_ = setting("card_number")
@@ -2091,6 +2104,7 @@ def invoice_screen(uid, tid, due, subject, requested, off=0):
     markup.row(Btn("✏️ مبلغ را اشتباه زدم / ارسال دستی فیش", callback_data=f"rcpt:{tid}", style="primary"))
     markup.row(Btn("❌ لغو فاکتور", callback_data=f"cancel:{tid}", style="danger"))
     msg = bot.send_message(uid, text, reply_markup=markup)
+    q("UPDATE topups SET msg_id=? WHERE id=?", (msg.message_id, tid))
     # اگر همین‌جا عکس بفرستد هم ثبت می‌شود
     bot.register_next_step_handler(msg, step, topup_receipt, (tid,), None)
 
