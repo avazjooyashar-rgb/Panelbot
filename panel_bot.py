@@ -13,7 +13,7 @@ from datetime import datetime, timedelta, timezone
 
 import requests
 import telebot
-from telebot.types import InlineKeyboardButton as Btn, InlineKeyboardMarkup, ReplyKeyboardMarkup
+from telebot.types import CopyTextButton, InlineKeyboardButton as Btn, InlineKeyboardMarkup, ReplyKeyboardMarkup
 
 try:
     import qrcode
@@ -375,13 +375,7 @@ def on_menu(m):
     elif text == MINE:
         order_list(cid, "status='done' AND user_id=?", (uid,), "mine")
     elif text == SUPPORT:
-        support = setting("support")
-        if not support:
-            return bot.send_message(cid, "پشتیبانی هنوز تنظیم نشده.", reply_markup=kb(HOME))
-        markup = InlineKeyboardMarkup(row_width=1)
-        markup.add(Btn("💬 پیام به پشتیبانی", url=f"https://t.me/{support}"),
-                   Btn(HOME[0], callback_data=HOME[1]))
-        bot.send_message(cid, "برای ارتباط با پشتیبانی بزن:", reply_markup=markup)
+        support_menu(cid)
     elif text == SUPER and uid == ADMIN_ID:
         admin_menu(cid)
     elif text in ADMIN_BUTTONS and uid == ADMIN_ID:
@@ -921,10 +915,10 @@ def make_tests(cid, uid):
     rows = q("SELECT id, name, server_id, test_mb, test_hours FROM panels WHERE test_mb>0")[0]
     if not rows:
         return bot.send_message(cid, "فعلاً اکانت تست فعال نیست.", reply_markup=kb(back("home")))
-    made = failed = 0
+    made, failed = [], 0
     for pid, panel, sid, mb, hours in rows:
         # اول ثبت می‌شود تا با دو بار زدن، دو تست ساخته نشود
-        if not q("INSERT OR IGNORE INTO tests VALUES(?,?)", (uid, pid))[2]:
+        if uid != ADMIN_ID and not q("INSERT OR IGNORE INTO tests VALUES(?,?)", (uid, pid))[2]:
             continue
         try:
             data = api(sid, "GET", "/api/groups/simple")
@@ -939,15 +933,52 @@ def make_tests(cid, uid):
             notify(ADMIN_ID, f"خطا در اکانت تست:\n{html.escape(str(e)[:500])}")
             failed += 1
             continue
-        send_config(cid, sid, user, f"🧪 تست {html.escape(panel)}\n📦 {mb_text(mb)} ┃ ⏳ {hours} ساعت", None)
-        made += 1
+        link = user.get("subscription_url", "")
+        if link.startswith("/"):
+            link = server(sid)[0] + link
+        made.append((panel, mb, hours, link))
+    if made:
+        send_tests(cid, made)
     if failed:
-        note = "❌ ساخت بعضی تست‌ها انجام نشد. بعداً دوباره امتحان کن."
-    elif made:
-        note = f"✅ {made} اکانت تست ساخته شد."
-    else:
-        note = "قبلاً اکانت تست گرفته‌ای."
-    bot.send_message(cid, note, reply_markup=kb(back("home")))
+        bot.send_message(cid, "❌ ساخت بعضی تست‌ها انجام نشد. بعداً دوباره امتحان کن.",
+                         reply_markup=kb(back("home")))
+    elif not made:
+        bot.send_message(cid, card("🧪 اکانت تست", "قبلاً اکانت تست گرفته‌ای.\nبرای ادامه می‌توانی پنل بخری 👇"),
+                         reply_markup=kb(("🛒 خرید پنل", "buy"), back("home")))
+
+
+def duration(hours):
+    return f"{hours // 24} روز" if hours % 24 == 0 else f"{hours} ساعت"
+
+
+def send_tests(cid, made):
+    marks = ["🟣", "🔵", "🟢", "🟡", "🟠", "🔴"]
+    head = f"🚀 <b>تست رایگانت آماده‌ست!</b>\n{LINE}\n"
+    blocks = []
+    for i, (panel, mb, hours, link) in enumerate(made):
+        blocks.append((f"\n{marks[i % len(marks)]} <b>{html.escape(panel)}</b>\n"
+                       f"<blockquote>📦 {mb_text(mb)}  •  ⏱ {duration(hours)}</blockquote>\n"
+                       f"<code>{html.escape(link)}</code>\n", panel, link))
+    # هر پیام تلگرام سقف طول دارد
+    groups, size_ = [[]], len(head)
+    for block in blocks:
+        if groups[-1] and size_ + len(block[0]) > 3500:
+            groups.append([])
+            size_ = len(head)
+        groups[-1].append(block)
+        size_ += len(block[0])
+    for number_, group in enumerate(groups):
+        markup = InlineKeyboardMarkup()
+        for _, panel, link in group:
+            if 0 < len(link) <= 256:
+                markup.row(Btn(f"📋 کپی لینک {panel}", copy_text=CopyTextButton(text=link)))
+        if number_ == len(groups) - 1:
+            markup.row(Btn("🛒 خرید پنل", callback_data="go:buy", style="success"),
+                       Btn("📖 راهنما", callback_data="go:help"))
+        text = head + "".join(b[0] for b in group)
+        if number_ == len(groups) - 1:
+            text += f"{LINE}\n👆 لینک را کپی کن و داخل برنامه‌ات اضافه کن."
+        notify(cid, text, reply_markup=markup, disable_web_page_preview=True)
 
 
 def send_config(cid, sid, user, title, markup):
@@ -1727,6 +1758,53 @@ def give_panel(cid, o, oid, target):
         pass
 
 
+# ---------- پشتیبانی و سوالات متداول ----------
+FAQ = [
+    ("💳 چطور کیف پول را شارژ کنم؟",
+     "از «👛 کیف پول» ← «افزایش موجودی» مبلغ را انتخاب کن، واریز کن و عکس رسید را بفرست.\n"
+     "بعد از تایید مدیریت، موجودی اضافه می‌شود."),
+    ("🛒 چطور پنل بخرم؟",
+     "اول کیف پول را شارژ کن، بعد «🛒 خرید پنل نمایندگی» ← انتخاب پنل و حجم ← پرداخت.\n"
+     "پنل بلافاصله ساخته می‌شود."),
+    ("🔑 یوزر و رمز پنلم کجاست؟",
+     "«📂 پنل‌های من» ← روی پنل بزن. یوزر، رمز و دکمه ورود آنجاست.\n"
+     "از همان‌جا می‌توانی رمز جدید هم بگیری."),
+    ("👤 چطور کاربر بسازم؟",
+     "داخل پنلت «ساخت کاربر» را بزن، بعد اسم، حجم و روز را بفرست.\n"
+     "کیوآر کد و لینک ساب را تحویل می‌گیری."),
+    ("➕ حجم پنلم تمام شده، چه کنم؟",
+     "داخل پنل «افزایش حجم» را بزن و از کیف پول پرداخت کن."),
+    ("🧪 اکانت تست چند بار می‌شود گرفت؟",
+     "از هر پنلی که تست فعال دارد، یک بار."),
+]
+
+
+def support_menu(cid):
+    markup = InlineKeyboardMarkup()
+    for i, (question, _) in enumerate(FAQ):
+        markup.row(Btn(question, callback_data=f"faq:{i}", style="primary"))
+    support = setting("support")
+    if support:
+        markup.row(Btn("💬 گفتگو با پشتیبانی", url=f"https://t.me/{support}", style="success"))
+    markup.row(Btn(HOME[0], callback_data=HOME[1]))
+    bot.send_message(cid, card("🎧 مرکز پشتیبانی",
+                               "👋 سلام، چطور کمکت کنیم؟\n\n"
+                               "📚 <b>سوالات متداول:</b> جواب سریع را از دکمه‌ها بگیر.\n\n"
+                               + ("💬 جوابت را پیدا نکردی؟ دکمه سبز را بزن." if support
+                                  else "پشتیبانی آنلاین هنوز تنظیم نشده.")),
+                     reply_markup=markup)
+
+
+def faq_answer(cid, index):
+    question, answer = FAQ[index]
+    markup = InlineKeyboardMarkup()
+    support = setting("support")
+    if support:
+        markup.row(Btn("💬 هنوز مشکل دارم", url=f"https://t.me/{support}", style="success"))
+    markup.row(Btn("🔙 بازگشت", callback_data="support"))
+    bot.send_message(cid, card(question, answer), reply_markup=markup)
+
+
 @bot.callback_query_handler(func=lambda c: True)
 def on_click(c):
     bot.answer_callback_query(c.id)
@@ -1747,6 +1825,10 @@ def on_click(c):
         return
     if key == "joined":
         bot.send_message(cid, "✅ خوش آمدی!", reply_markup=main_menu(uid))
+    elif key == "support":
+        support_menu(cid)
+    elif key == "faq":
+        faq_answer(cid, int(val))
     elif key == "go":
         open_shortcut(cid, uid, val)
     elif key == "home":
