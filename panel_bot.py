@@ -979,18 +979,23 @@ def duration(hours):
 
 
 def send_tests(cid, made):
-    marks = ["🟣", "🔵", "🟢", "🟡", "🟠", "🔴"]
-    notify(cid, f"🎉 <b>تست رایگانت آماده‌ست!</b>\n{LINE}\n"
-                f"✨ {len(made)} سرویس برایت فعال شد.\nزیر هر کدام «کپی لینک» را بزن 👇")
-    for i, (panel, mb, hours, link) in enumerate(made):
-        markup = None
-        if 0 < len(link) <= 256:
-            markup = InlineKeyboardMarkup()
-            markup.row(Btn("📋 کپی لینک", copy_text=CopyTextButton(text=link), style="primary"))
-        notify(cid, f"{marks[i % len(marks)]} <b>{html.escape(panel)}</b>\n{LINE}\n"
-                    f"📦 حجم: <b>{mb_text(mb)}</b>\n⏱ مدت: <b>{duration(hours)}</b>\n\n"
-                    f"🔗 لینک اشتراک:\n<blockquote><code>{html.escape(link)}</code></blockquote>",
-               reply_markup=markup, disable_web_page_preview=True)
+    same = len({(mb, hours) for _, mb, hours, _ in made}) == 1
+    head = "🎉 <b>اکانت تست رایگانت فعال شد!</b>\n\n"
+    if same:
+        head += f"📦 حجم هر سرویس: <b>{mb_text(made[0][1])}</b>\n⏱ اعتبار: <b>{duration(made[0][2])}</b>\n\n"
+    text = head
+    for i, (panel, mb, hours, link) in enumerate(made, 1):
+        block = f"🔸 <b>سرویس {i} ┃ {html.escape(panel)}</b>\n"
+        if not same:
+            block += f"📦 {mb_text(mb)} • ⏱ {duration(hours)}\n"
+        block += f"<pre>{html.escape(link)}</pre>\n"
+        # هر پیام تلگرام سقف طول دارد
+        if text != head and len(text) + len(block) > 3700:
+            notify(cid, text, disable_web_page_preview=True)
+            text = ""
+        text += block
+    end = "✨ لینک را کپی کن، داخل برنامه‌ات اضافه کن و لذت ببر."
+    notify(cid, text + end, disable_web_page_preview=True)
 
 
 def send_config(cid, sid, user, title, markup):
