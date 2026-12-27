@@ -42,7 +42,7 @@ ADMIN_BUTTONS = {
     "👥 کاربران و کیف پول": "a_users", "🗂 پنل‌های مشتریان": "a_orders",
     "📊 آمار": "a_stats", "💰 مدیریت پرداختی‌ها": "a_payments",
     "📣 پیام همگانی": "a_broadcast", "🎧 تنظیم پشتیبانی": "a_support",
-    "🤖 تایید خودکار": "a_sms", "💳 شماره کارت": "a_card", "🔌 اتصال پنل": "a_connect",
+    "🤖 تایید خودکار": "a_sms", "🎁 کد تخفیف": "a_codes", "💳 شماره کارت": "a_card", "🔌 اتصال پنل": "a_connect",
     "📢 عضویت اجباری": "a_join", "💾 بک‌آپ": "a_bk",
 }
 MENU = {ACCOUNT, HELP, TEST, BUY, WALLET, MINE, SUPPORT, SUPER, USER_MODE, *ADMIN_BUTTONS}
@@ -64,7 +64,7 @@ def delete(cid, mid):
 
 
 ADMIN_ROOTS = {"a_plans", "a_users", "a_orders", "a_stats", "a_payments", "a_broadcast",
-               "a_support", "a_card", "a_connect", "a_bk", "a_send", "a_cancel", "a_join", "a_btn", "a_sms"}
+               "a_support", "a_card", "a_connect", "a_bk", "a_send", "a_cancel", "a_join", "a_btn", "a_sms", "a_codes"}
 
 
 def admin_parent(key, val):
@@ -77,6 +77,7 @@ def admin_parent(key, val):
         (("a_pl", "a_other", "a_dp"), f"a_list:{first}"),
         (("a_tset", "a_toff", "a_treset"), f"a_test:{first}"),
         (("a_ren", "a_del", "a_change"), f"a_set:{first}"),
+        (("a_cadd", "a_cdel"), "a_codes"), (("a_amt",), "a_payments"),
         (("a_smstoggle", "a_smskey"), "a_sms"), (("a_jadd", "a_jdel"), "a_join"), (("a_newcard",), "a_card"), (("a_user", "a_find"), "a_users:0"),
         (("a_bal", "a_hist", "a_msg", "a_block"), f"a_user:{first}"),
         (("a_order",), "a_orders"), (("a_server", "a_newconn", "a_off"), "a_connect"),
@@ -512,10 +513,7 @@ def show_plans(cid, pid):
 def invoice(cid, uid, pid, gb, price):
     oid = q("INSERT INTO orders(user_id,panel_id,gb,price,status) VALUES(?,?,?,?,'new')",
             (uid, pid, gb, price))[1]
-    bot.send_message(cid, card("🧾 پیش‌فاکتور", f"📦 حجم: {size(gb)}\n💰 مبلغ: <b>{price:,}</b> تومان\n"
-                                                 f"👛 موجودی تو: {balance(uid):,} تومان"),
-                     reply_markup=kb(("💳 کارت به کارت", f"card:{oid}"),
-                                     ("👛 پرداخت از کیف پول", f"pay:{oid}"), back(f"p:{pid}")))
+    order_screen(cid, uid, oid)
 
 
 def custom_gb(m, pid):
@@ -536,8 +534,14 @@ def pay(cid, uid, oid):
     if not row or not q("UPDATE orders SET status='processing' WHERE id=? AND status='new'", (oid,))[2]:
         return
     gb, price, role_id, sid = row
+    code, full = one("SELECT code, full_price FROM orders WHERE id=?", (oid,))
+    if code and not claim_coupon(code, uid):
+        q("UPDATE orders SET status='new', price=?, code=NULL WHERE id=?", (full, oid))
+        bot.send_message(cid, "❌ کد تخفیف دیگر قابل استفاده نیست.")
+        return order_screen(cid, uid, oid)
     if not q("UPDATE users SET balance=balance-? WHERE id=? AND balance>=?", (price, uid, price))[2]:
         q("UPDATE orders SET status='new' WHERE id=?", (oid,))
+        release_coupon(code, uid)
         return bot.send_message(cid, "موجودی کیف پول کافی نیست. یکی را انتخاب کن 👇",
                                 reply_markup=kb(("💳 کارت به کارت", f"card:{oid}"),
                                                 ("➕ افزایش موجودی", "top"), HOME))
@@ -548,6 +552,7 @@ def pay(cid, uid, oid):
     except Exception as e:
         q("UPDATE users SET balance=balance+? WHERE id=?", (price, uid))
         q("UPDATE orders SET status='failed' WHERE id=?", (oid,))
+        release_coupon(code, uid)
         record(uid, price, "برگشت وجه")
         notify(ADMIN_ID, f"خطا در ساخت {username} (سفارش #{oid}):\n{html.escape(str(e))}")
         return bot.send_message(cid, "ساخت پنل انجام نشد و مبلغ به کیف پولت برگشت.")
@@ -573,8 +578,11 @@ def topup_amount(m):
 
 
 def start_topup(cid, amount):
-    tid, due = new_payment(cid, amount)
-    invoice_screen(cid, tid, due, "شارژ کیف پول", back("top"))
+    if not has_coupons():
+        return topup_invoice(cid, amount)
+    bot.send_message(cid, card("🎁 کد تخفیف داری؟", f"💰 مبلغ شارژ: {amount:,} تومان"),
+                     reply_markup=kb(("🎁 بله، کد دارم", f"cpt:{amount}"),
+                                     ("➡️ ندارم، ادامه", f"nocp:{amount}"), back("top")))
 
 
 def pay_by_card(cid, uid, oid):
@@ -584,7 +592,7 @@ def pay_by_card(cid, uid, oid):
         return
     gb, price, pid = row
     tid, due = new_payment(uid, price, oid)
-    invoice_screen(cid, tid, due, f"خرید پنل {size(gb)}", back(f"p:{pid}"))
+    invoice_screen(cid, tid, due, f"خرید پنل {size(gb)}")
 
 
 def topup_receipt(m, tid):
@@ -606,9 +614,16 @@ def review(tid, approve, auto=False):
             if not con.execute("UPDATE topups SET status=? WHERE id=? AND status IN ('review', ?)",
                                (status, tid, "waiting" if auto else "review")).rowcount:
                 return
-            uid, amount, order_id = con.execute(
-                "SELECT user_id, amount, order_id FROM topups WHERE id=?", (tid,)).fetchone()
+            uid, amount, order_id, bonus, code = con.execute(
+                "SELECT user_id, amount, order_id, bonus, code FROM topups WHERE id=?", (tid,)).fetchone()
             if approve:
+                if code:
+                    info = con.execute("SELECT max_uses FROM coupons WHERE code=?", (code,)).fetchone()
+                    used = con.execute("SELECT COUNT(*) FROM coupon_uses WHERE code=?", (code,)).fetchone()[0]
+                    fresh = info and used < info[0] and con.execute(
+                        "INSERT OR IGNORE INTO coupon_uses VALUES(?,?)", (code, uid)).rowcount
+                    if fresh:
+                        amount += bonus or 0
                 con.execute("UPDATE users SET balance=balance+? WHERE id=?", (amount, uid))
     finally:
         con.close()
@@ -911,6 +926,15 @@ def admin_click(cid, key, val):
     elif key == "a_jdel":
         q("DELETE FROM channels WHERE username=?", (val,))
         join_screen(cid)
+    elif key == "a_codes":
+        codes_screen(cid)
+    elif key == "a_cadd":
+        ask(cid, "بفرست: کد | درصد | تعداد\nمثال: OFF10 | 10 | 50", save_code)
+    elif key == "a_cdel":
+        q("DELETE FROM coupons WHERE code=?", (val,))
+        codes_screen(cid)
+    elif key == "a_amt":
+        ask(cid, "مبلغ واقعی واریزشده (تومان):", change_amount, int(val), to=back(f"a_receipt:{val}"))
     elif key == "a_sms":
         sms_screen(cid)
     elif key == "a_smstoggle":
@@ -1569,7 +1593,8 @@ def receipt_screen(cid, tid):
     state = {"review": "⏳ در انتظار", "done": "✅ تایید شده", "rejected": "❌ رد شده"}.get(status, status)
     text = (f"شارژ #{tid}\n👤 {html.escape(name or '-')} (<code>{uid}</code>)\n"
             f"💰 {amount:,} تومان\n{state}")
-    buttons = [[("✅ تایید", f"a_ok:{tid}"), ("❌ رد", f"a_no:{tid}")]] if status == "review" else []
+    buttons = [[("✅ تایید", f"a_ok:{tid}"), ("❌ رد", f"a_no:{tid}")],
+               ("✏️ تغییر مبلغ", f"a_amt:{tid}")] if status == "review" else []
     markup = with_back(kb(*buttons), f"a_pays:{status}")
     if file_id:
         msg = notify_photo(cid, file_id, caption=text, reply_markup=markup)
@@ -1840,6 +1865,124 @@ def faq_answer(cid, index):
     bot.send_message(cid, card(question, answer), reply_markup=markup)
 
 
+# ---------- کد تخفیف ----------
+q("CREATE TABLE IF NOT EXISTS coupons(code TEXT PRIMARY KEY, percent INTEGER, max_uses INTEGER)")
+q("CREATE TABLE IF NOT EXISTS coupon_uses(code TEXT, user_id INTEGER, PRIMARY KEY(code, user_id))")
+for table, column, kind in (("orders", "code", "TEXT"), ("orders", "full_price", "INTEGER"),
+                            ("topups", "bonus", "INTEGER DEFAULT 0"), ("topups", "code", "TEXT")):
+    if column not in [c[1] for c in q(f"PRAGMA table_info({table})")[0]]:
+        q(f"ALTER TABLE {table} ADD COLUMN {column} {kind}")
+
+
+def coupon_percent(code, uid):
+    """درصد تخفیف، یا None اگر کد برای این کاربر قابل استفاده نیست"""
+    row = one("SELECT percent, max_uses FROM coupons WHERE code=?", (code,))
+    if not row or one("SELECT 1 FROM coupon_uses WHERE code=? AND user_id=?", (code, uid)):
+        return None
+    return row[0] if one("SELECT COUNT(*) FROM coupon_uses WHERE code=?", (code,))[0] < row[1] else None
+
+
+def claim_coupon(code, uid):
+    with lock:
+        if coupon_percent(code, uid) is None:
+            return False
+        q("INSERT INTO coupon_uses VALUES(?,?)", (code, uid))
+        return True
+
+
+def release_coupon(code, uid):
+    if code:
+        q("DELETE FROM coupon_uses WHERE code=? AND user_id=?", (code, uid))
+
+
+def has_coupons():
+    return bool(one("""SELECT 1 FROM coupons c WHERE
+                       (SELECT COUNT(*) FROM coupon_uses u WHERE u.code=c.code) < c.max_uses"""))
+
+
+def order_coupon(m, oid):
+    uid, cid = m.from_user.id, m.chat.id
+    code = (m.text or "").strip().upper()
+    percent = coupon_percent(code, uid)
+    row = one("""SELECT panel_id, gb, COALESCE(full_price, price) FROM orders
+                 WHERE id=? AND user_id=? AND status='new'""", (oid, uid))
+    if not row:
+        return
+    pid, gb, full = row
+    if percent is None:
+        return ask(cid, "❌ کد معتبر نیست یا قبلاً استفاده شده. دوباره بفرست:", order_coupon, oid,
+                   to=back(f"inv:{oid}"))
+    q("UPDATE orders SET price=?, full_price=?, code=? WHERE id=?",
+      (full * (100 - percent) // 100, full, code, oid))
+    order_screen(cid, uid, oid)
+
+
+def order_screen(cid, uid, oid):
+    row = one("""SELECT panel_id, gb, price, full_price, code FROM orders
+                 WHERE id=? AND user_id=? AND status='new'""", (oid, uid))
+    if not row:
+        return
+    pid, gb, price, full, code = row
+    off = f"🎁 تخفیف ({code}): {full - price:,} تومان\n" if code else ""
+    buttons = [("💳 کارت به کارت", f"card:{oid}"), ("👛 پرداخت از کیف پول", f"pay:{oid}")]
+    if not code and has_coupons():
+        buttons.append(("🎁 کد تخفیف دارم", f"ocp:{oid}"))
+    bot.send_message(cid, card("🧾 پیش‌فاکتور", f"📦 حجم: {size(gb)}\n{off}💰 مبلغ: <b>{price:,}</b> تومان\n"
+                                                 f"👛 موجودی تو: {balance(uid):,} تومان"),
+                     reply_markup=kb(*buttons, back(f"p:{pid}")))
+
+
+def topup_coupon(m, amount):
+    uid, cid = m.from_user.id, m.chat.id
+    code = (m.text or "").strip().upper()
+    if coupon_percent(code, uid) is None:
+        return ask(cid, "❌ کد معتبر نیست یا قبلاً استفاده شده. دوباره بفرست:", topup_coupon, amount,
+                   to=back(f"nocp:{amount}", "➡️ ادامه بدون کد"))
+    topup_invoice(cid, amount, code)
+
+
+def topup_invoice(cid, amount, code=None):
+    percent = coupon_percent(code, cid) if code else None
+    pay_now = amount * (100 - percent) // 100 if percent else amount
+    tid, due = new_payment(cid, pay_now)
+    if percent:
+        q("UPDATE topups SET bonus=?, code=? WHERE id=?", (amount - pay_now, code, tid))
+        subject = f"شارژ {amount:,} تومان ┃ تخفیف {amount - pay_now:,}"
+    else:
+        subject = "شارژ کیف پول"
+    invoice_screen(cid, tid, due, subject)
+
+
+def codes_screen(cid):
+    rows = q("""SELECT c.code, c.percent, c.max_uses,
+                (SELECT COUNT(*) FROM coupon_uses u WHERE u.code=c.code) FROM coupons c""")[0]
+    bot.send_message(cid, card("🎁 کدهای تخفیف", "\n".join(
+        f"• <code>{c}</code> ┃ {p}٪ ┃ {used} از {m} استفاده" for c, p, m, used in rows) or "هنوز کدی نیست."),
+        reply_markup=kb(*[(f"🗑 حذف {r[0]}", f"a_cdel:{r[0]}") for r in rows], ("➕ کد جدید", "a_cadd")))
+
+
+def save_code(m):
+    try:
+        code, percent, uses = [x.strip() for x in m.text.split("|")]
+        code, percent, uses = code.upper(), number(percent), number(uses)
+        assert code.isascii() and code.isalnum() and 3 <= len(code) <= 20
+        assert 1 <= percent <= 90 and uses >= 1
+    except Exception:
+        return ask(m.chat.id, "فرمت: کد | درصد | تعداد\nمثال: OFF10 | 10 | 50", save_code)
+    q("INSERT OR REPLACE INTO coupons VALUES(?,?,?)", (code, percent, uses))
+    codes_screen(m.chat.id)
+
+
+def change_amount(m, tid):
+    try:
+        amount = number(m.text)
+        assert 1000 <= amount <= 1_000_000_000
+    except (ValueError, AssertionError):
+        return ask(m.chat.id, "مبلغ واریزشده را به تومان بفرست:", change_amount, tid)
+    q("UPDATE topups SET amount=?, bonus=0, code=NULL WHERE id=? AND status='review'", (amount, tid))
+    receipt_screen(m.chat.id, tid)
+
+
 # ---------- تایید خودکار کارت به کارت (پیامک از ماکرودروید) ----------
 q("CREATE TABLE IF NOT EXISTS sms(hash TEXT PRIMARY KEY, created INTEGER)")
 SMS_PORT = int(os.environ.get("SMS_PORT", "8787"))
@@ -1859,18 +2002,16 @@ def sms_key():
 def new_payment(uid, amount, order_id=None):
     """یک پرداخت در انتظار می‌سازد؛ در حالت خودکار مبلغ یکتا می‌شود"""
     with lock:
-        due = amount
-        if auto_on():
-            used = {r[0] for r in q("SELECT amount FROM topups WHERE created>?",
-                                    (int(time.time()) - 2 * MATCH_WINDOW,))[0]}
-            free = [amount + i for i in range(1, 1000) if amount + i not in used]
-            due = secrets.choice(free) if free else amount
+        used = {r[0] for r in q("SELECT amount FROM topups WHERE created>?",
+                                (int(time.time()) - 2 * MATCH_WINDOW,))[0]}
+        free = [amount + i for i in range(1, 1000) if amount + i not in used]
+        due = secrets.choice(free) if free else amount
         tid = q("INSERT INTO topups(user_id,amount,status,order_id,created) VALUES(?,?,'waiting',?,?)",
                 (uid, due, order_id, int(time.time())))[1]
     return tid, due
 
 
-def invoice_screen(uid, tid, due, subject, back_to):
+def invoice_screen(uid, tid, due, subject):
     """فاکتور کارت به کارت؛ مبلغ و شماره کارت با لمس کپی می‌شوند"""
     number_ = setting("card_number")
     owner = setting("card_name")
@@ -1895,14 +2036,8 @@ def invoice_screen(uid, tid, due, subject, back_to):
     else:
         text += "📸 بعد از واریز، <b>عکس رسید</b> را همین‌جا بفرست."
     markup = InlineKeyboardMarkup()
-    copies = [Btn("📋 کپی مبلغ", copy_text=CopyTextButton(text=str(due * 10)), style="primary")]
-    if number_:
-        copies.append(Btn("📋 کپی کارت", copy_text=CopyTextButton(text=number_), style="primary"))
-    markup.row(*copies)
-    if auto:
-        markup.row(Btn("📤 تایید نشد؟ ارسال رسید", callback_data=f"rcpt:{tid}", style="success"))
+    markup.row(Btn("✏️ مبلغ را اشتباه زدم / ارسال دستی فیش", callback_data=f"rcpt:{tid}", style="primary"))
     markup.row(Btn("❌ لغو فاکتور", callback_data=f"cancel:{tid}", style="danger"))
-    markup.row(Btn(back_to[0], callback_data=back_to[1]))
     msg = bot.send_message(uid, text, reply_markup=markup)
     # اگر همین‌جا عکس بفرستد هم ثبت می‌شود
     bot.register_next_step_handler(msg, step, topup_receipt, (tid,), None)
@@ -2088,6 +2223,15 @@ def on_click(c):
         else:
             q("UPDATE topups SET status='cancelled' WHERE id=?", (tid,))
             bot.send_message(cid, "❌ فاکتور لغو شد.", reply_markup=kb(HOME))
+    elif key == "ocp":
+        ask(cid, "🎁 کد تخفیف را بفرست:", order_coupon, int(val), to=back(f"inv:{val}"))
+    elif key == "inv":
+        order_screen(cid, uid, int(val))
+    elif key == "cpt":
+        ask(cid, "🎁 کد تخفیف را بفرست:", topup_coupon, int(val), to=back("top"))
+    elif key == "nocp":
+        if 1000 <= int(val) <= 1_000_000_000:
+            topup_invoice(cid, int(val))
     elif key == "card":
         pay_by_card(cid, uid, int(val))
     elif key == "pay":
