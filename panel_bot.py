@@ -574,8 +574,7 @@ def topup_amount(m):
 
 def start_topup(cid, amount):
     tid, due = new_payment(cid, amount)
-    ask(cid, card("💳 واریز", pay_text(due)), topup_receipt, tid, to=back("top"),
-        copy=setting("card_number"))
+    invoice_screen(cid, tid, due, "شارژ کیف پول", back("top"))
 
 
 def pay_by_card(cid, uid, oid):
@@ -585,9 +584,7 @@ def pay_by_card(cid, uid, oid):
         return
     gb, price, pid = row
     tid, due = new_payment(uid, price, oid)
-    ask(cid, card("💳 کارت به کارت", f"📦 پنل {size(gb)}\n{pay_text(due)}\n\n"
-                                    "✅ بعد از تایید، پنل خودکار ساخته می‌شود."),
-        topup_receipt, tid, to=back(f"p:{pid}"), copy=setting("card_number"))
+    invoice_screen(cid, tid, due, f"خرید پنل {size(gb)}", back(f"p:{pid}"))
 
 
 def topup_receipt(m, tid):
@@ -1873,12 +1870,42 @@ def new_payment(uid, amount, order_id=None):
     return tid, due
 
 
-def pay_text(due):
-    text = f"💰 مبلغ: <b>{due:,}</b> تومان\n💱 معادل: <code>{due * 10}</code> ریال\n\n{card_info()}\n\n"
-    if auto_on():
-        return text + ("⚠️ <b>دقیقاً همین مبلغ</b> را واریز کن تا خودکار تایید شود.\n"
-                       "⏱ مهلت: یک ساعت. اگر تا ۵ دقیقه تایید نشد، عکس رسید را بفرست.")
-    return text + "📸 بعد از واریز، عکس رسید را بفرست."
+def invoice_screen(uid, tid, due, subject, back_to):
+    """فاکتور کارت به کارت؛ مبلغ و شماره کارت با لمس کپی می‌شوند"""
+    number_ = setting("card_number")
+    owner = setting("card_name")
+    auto = auto_on()
+    dots = "┄" * 20
+    text = (f"💳 <b>فاکتور کارت به کارت</b>{' ┃ ⚡️ تایید خودکار' if auto else ''}\n{LINE}\n"
+            f"🔖 شماره فاکتور: <code>PS-{tid:05d}</code>\n"
+            f"🛍 بابت: <b>{subject}</b>\n"
+            f"💰 مبلغ: {due:,} تومان\n{dots}\n"
+            f"👇 <b>مبلغ واریز به ریال</b> (لمس کن تا کپی شود)\n"
+            f"<blockquote><code>{due * 10}</code></blockquote>\n")
+    if number_:
+        text += (f"👇 <b>شماره کارت</b>\n<blockquote><code>{number_}</code></blockquote>\n"
+                 f"👤 به نام: <b>{html.escape(owner)}</b>\n")
+    else:
+        text += f"{card_info()}\n"
+    text += dots + "\n"
+    if auto:
+        text += ("⚠️ <b>دقیقاً همین مبلغ</b> را واریز کن، نه کمتر و نه بیشتر.\n"
+                 "⏱ مهلت واریز: <b>۶۰ دقیقه</b>\n"
+                 "✅ لازم نیست رسید بفرستی؛ بعد از واریز خودکار تایید می‌شود.")
+    else:
+        text += "📸 بعد از واریز، <b>عکس رسید</b> را همین‌جا بفرست."
+    markup = InlineKeyboardMarkup()
+    copies = [Btn("📋 کپی مبلغ", copy_text=CopyTextButton(text=str(due * 10)), style="primary")]
+    if number_:
+        copies.append(Btn("📋 کپی کارت", copy_text=CopyTextButton(text=number_), style="primary"))
+    markup.row(*copies)
+    if auto:
+        markup.row(Btn("📤 تایید نشد؟ ارسال رسید", callback_data=f"rcpt:{tid}", style="success"))
+    markup.row(Btn("❌ لغو فاکتور", callback_data=f"cancel:{tid}", style="danger"))
+    markup.row(Btn(back_to[0], callback_data=back_to[1]))
+    msg = bot.send_message(uid, text, reply_markup=markup)
+    # اگر همین‌جا عکس بفرستد هم ثبت می‌شود
+    bot.register_next_step_handler(msg, step, topup_receipt, (tid,), None)
 
 
 def deposit_rial(text):
@@ -2052,6 +2079,15 @@ def on_click(c):
         row = one("SELECT panel_id, gb, price FROM plans WHERE id=?", (int(val),))
         if row:
             invoice(cid, uid, *row)
+    elif key in ("rcpt", "cancel"):
+        tid = int(val)
+        if not one("SELECT 1 FROM topups WHERE id=? AND user_id=? AND status='waiting'", (tid, uid)):
+            bot.send_message(cid, "این فاکتور قبلاً ثبت، تایید یا لغو شده است.", reply_markup=kb(HOME))
+        elif key == "rcpt":
+            ask(cid, "📸 عکس رسید را بفرست:", topup_receipt, tid, to=back("wallet"))
+        else:
+            q("UPDATE topups SET status='cancelled' WHERE id=?", (tid,))
+            bot.send_message(cid, "❌ فاکتور لغو شد.", reply_markup=kb(HOME))
     elif key == "card":
         pay_by_card(cid, uid, int(val))
     elif key == "pay":
