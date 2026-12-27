@@ -187,6 +187,10 @@ if "file_id" not in [c[1] for c in q("PRAGMA table_info(topups)")[0]]:
     q("ALTER TABLE topups ADD COLUMN file_id TEXT")
 
 
+if "order_id" not in [c[1] for c in q("PRAGMA table_info(topups)")[0]]:
+    q("ALTER TABLE topups ADD COLUMN order_id INTEGER")
+
+
 def setting(key, default=""):
     row = one("SELECT value FROM settings WHERE key=?", (key,))
     return row[0] if row else default
@@ -216,7 +220,7 @@ def style_of(data):
         return "success"
     if data.startswith(("m_del", "m_off:", "a_no:", "a_del", "a_off:", "a_dp:")):
         return "danger"
-    if data.startswith(("p:", "b:", "c:", "mine:", "amt:", "t:", "m_new:", "w_name:")):
+    if data.startswith(("card:", "p:", "b:", "c:", "mine:", "amt:", "t:", "m_new:", "w_name:")):
         return "primary"
     return None
 
@@ -333,8 +337,14 @@ def main_menu(uid):
     return m
 
 
-def ask(chat_id, text, handler, *args, to=None):
-    msg = bot.send_message(chat_id, text, reply_markup=kb(to) if to else None)
+def ask(chat_id, text, handler, *args, to=None, copy=None):
+    markup = kb(to) if to else None
+    if copy:
+        markup = InlineKeyboardMarkup()
+        markup.row(Btn("📋 کپی شماره کارت", copy_text=CopyTextButton(text=copy), style="primary"))
+        if to:
+            markup.row(Btn(to[0], callback_data=to[1]))
+    msg = bot.send_message(chat_id, text, reply_markup=markup)
     bot.register_next_step_handler(msg, step, handler, args, getattr(current, "admin_back", None))
 
 
@@ -441,7 +451,7 @@ def topup_menu(cid):
 def help_menu(cid):
     bot.send_message(cid, card("📖 راهنمای ربات",
         "1️⃣ <b>شارژ:</b> کیف پول ← افزایش موجودی ← واریز و ارسال رسید\n\n"
-        "2️⃣ <b>خرید:</b> خرید پنل نمایندگی ← انتخاب پنل و حجم ← پرداخت\n\n"
+        "2️⃣ <b>خرید:</b> خرید پنل ← انتخاب حجم ← کارت به کارت یا کیف پول\n\n"
         "3️⃣ <b>ورود:</b> پنل‌های من ← یوزر، رمز و دکمه ورود\n\n"
         "4️⃣ <b>ساخت کاربر:</b> داخل پنل ← اسم، حجم و روز\n\n"
         "🧪 قبل از خرید می‌توانی اکانت تست بگیری."), reply_markup=kb(HOME))
@@ -494,7 +504,8 @@ def invoice(cid, uid, pid, gb, price):
             (uid, pid, gb, price))[1]
     bot.send_message(cid, card("🧾 پیش‌فاکتور", f"📦 حجم: {size(gb)}\n💰 مبلغ: <b>{price:,}</b> تومان\n"
                                                  f"👛 موجودی تو: {balance(uid):,} تومان"),
-                     reply_markup=kb(("✅ پرداخت از کیف پول", f"pay:{oid}"), back(f"p:{pid}")))
+                     reply_markup=kb(("💳 کارت به کارت", f"card:{oid}"),
+                                     ("👛 پرداخت از کیف پول", f"pay:{oid}"), back(f"p:{pid}")))
 
 
 def custom_gb(m, pid):
@@ -517,8 +528,9 @@ def pay(cid, uid, oid):
     gb, price, role_id, sid = row
     if not q("UPDATE users SET balance=balance-? WHERE id=? AND balance>=?", (price, uid, price))[2]:
         q("UPDATE orders SET status='new' WHERE id=?", (oid,))
-        return bot.send_message(cid, "موجودی کافی نیست. اول کیف پول را شارژ کن.",
-                                reply_markup=kb(("➕ افزایش موجودی", "top"), HOME))
+        return bot.send_message(cid, "موجودی کیف پول کافی نیست. یکی را انتخاب کن 👇",
+                                reply_markup=kb(("💳 کارت به کارت", f"card:{oid}"),
+                                                ("➕ افزایش موجودی", "top"), HOME))
     record(uid, -price, f"خرید پنل {size(gb)}")
     username = "rs" + secrets.token_hex(4)
     try:
@@ -553,14 +565,27 @@ def topup_amount(m):
 def start_topup(cid, amount):
     ask(cid, card("💳 واریز", f"💰 مبلغ: <b>{amount:,}</b> تومان\n\n{card_info()}\n\n"
                              "📸 بعد از واریز، عکس رسید را بفرست."),
-        topup_receipt, amount, to=back("top"))
+        topup_receipt, amount, to=back("top"), copy=setting("card_number"))
 
 
-def topup_receipt(m, amount):
+def pay_by_card(cid, uid, oid):
+    row = one("""SELECT o.gb, o.price, o.panel_id FROM orders o JOIN panels p ON p.id=o.panel_id
+                 WHERE o.id=? AND o.user_id=? AND o.status='new'""", (oid, uid))
+    if not row:
+        return
+    gb, price, pid = row
+    ask(cid, card("💳 کارت به کارت", f"📦 پنل {size(gb)}\n💰 مبلغ: <b>{price:,}</b> تومان\n\n{card_info()}\n\n"
+                                    "📸 بعد از واریز، عکس رسید را بفرست.\n"
+                                    "✅ با تایید رسید، پنل خودکار ساخته می‌شود."),
+        topup_receipt, price, oid, to=back(f"p:{pid}"), copy=setting("card_number"))
+
+
+def topup_receipt(m, amount, order_id=None):
     if not m.photo:
-        return ask(m.chat.id, "فقط عکس رسید را بفرست.", topup_receipt, amount, to=back("top"))
-    tid = q("INSERT INTO topups(user_id,amount,status,file_id) VALUES(?,?,'review',?)",
-            (m.from_user.id, amount, m.photo[-1].file_id))[1]
+        return ask(m.chat.id, "فقط عکس رسید را بفرست.", topup_receipt, amount, order_id,
+                   to=back("wallet"))
+    q("INSERT INTO topups(user_id,amount,status,file_id,order_id) VALUES(?,?,'review',?,?)",
+      (m.from_user.id, amount, m.photo[-1].file_id, order_id))
     bot.send_message(m.chat.id, "رسید ثبت شد، منتظر تایید باش ⏳", reply_markup=kb(HOME))
 
 
@@ -572,8 +597,8 @@ def review(tid, approve):
             if not con.execute("UPDATE topups SET status=? WHERE id=? AND status='review'",
                                (status, tid)).rowcount:
                 return
-            uid, amount = con.execute("SELECT user_id, amount FROM topups WHERE id=?",
-                                      (tid,)).fetchone()
+            uid, amount, order_id = con.execute(
+                "SELECT user_id, amount, order_id FROM topups WHERE id=?", (tid,)).fetchone()
             if approve:
                 con.execute("UPDATE users SET balance=balance+? WHERE id=?", (amount, uid))
     finally:
@@ -583,6 +608,8 @@ def review(tid, approve):
     bot.send_message(uid, f"✅ کیف پولت {amount:,} تومان شارژ شد." if approve
                      else "❌ رسید شارژ تایید نشد.")
     bot.send_message(ADMIN_ID, f"شارژ #{tid} {'تایید' if approve else 'رد'} شد.")
+    if approve and order_id:
+        pay(uid, uid, order_id)  # اگر نشد، مبلغ در کیف پول می‌ماند
 
 
 # ---------- سوپر ادمین ----------
@@ -953,32 +980,17 @@ def duration(hours):
 
 def send_tests(cid, made):
     marks = ["🟣", "🔵", "🟢", "🟡", "🟠", "🔴"]
-    head = f"🚀 <b>تست رایگانت آماده‌ست!</b>\n{LINE}\n"
-    blocks = []
+    notify(cid, f"🎉 <b>تست رایگانت آماده‌ست!</b>\n{LINE}\n"
+                f"✨ {len(made)} سرویس برایت فعال شد.\nزیر هر کدام «کپی لینک» را بزن 👇")
     for i, (panel, mb, hours, link) in enumerate(made):
-        blocks.append((f"\n{marks[i % len(marks)]} <b>{html.escape(panel)}</b>\n"
-                       f"<blockquote>📦 {mb_text(mb)}  •  ⏱ {duration(hours)}</blockquote>\n"
-                       f"<code>{html.escape(link)}</code>\n", panel, link))
-    # هر پیام تلگرام سقف طول دارد
-    groups, size_ = [[]], len(head)
-    for block in blocks:
-        if groups[-1] and size_ + len(block[0]) > 3500:
-            groups.append([])
-            size_ = len(head)
-        groups[-1].append(block)
-        size_ += len(block[0])
-    for number_, group in enumerate(groups):
-        markup = InlineKeyboardMarkup()
-        for _, panel, link in group:
-            if 0 < len(link) <= 256:
-                markup.row(Btn(f"📋 کپی لینک {panel}", copy_text=CopyTextButton(text=link)))
-        if number_ == len(groups) - 1:
-            markup.row(Btn("🛒 خرید پنل", callback_data="go:buy", style="success"),
-                       Btn("📖 راهنما", callback_data="go:help"))
-        text = head + "".join(b[0] for b in group)
-        if number_ == len(groups) - 1:
-            text += f"{LINE}\n👆 لینک را کپی کن و داخل برنامه‌ات اضافه کن."
-        notify(cid, text, reply_markup=markup, disable_web_page_preview=True)
+        markup = None
+        if 0 < len(link) <= 256:
+            markup = InlineKeyboardMarkup()
+            markup.row(Btn("📋 کپی لینک", copy_text=CopyTextButton(text=link), style="primary"))
+        notify(cid, f"{marks[i % len(marks)]} <b>{html.escape(panel)}</b>\n{LINE}\n"
+                    f"📦 حجم: <b>{mb_text(mb)}</b>\n⏱ مدت: <b>{duration(hours)}</b>\n\n"
+                    f"🔗 لینک اشتراک:\n<blockquote><code>{html.escape(link)}</code></blockquote>",
+               reply_markup=markup, disable_web_page_preview=True)
 
 
 def send_config(cid, sid, user, title, markup):
@@ -1764,8 +1776,8 @@ FAQ = [
      "از «👛 کیف پول» ← «افزایش موجودی» مبلغ را انتخاب کن، واریز کن و عکس رسید را بفرست.\n"
      "بعد از تایید مدیریت، موجودی اضافه می‌شود."),
     ("🛒 چطور پنل بخرم؟",
-     "اول کیف پول را شارژ کن، بعد «🛒 خرید پنل نمایندگی» ← انتخاب پنل و حجم ← پرداخت.\n"
-     "پنل بلافاصله ساخته می‌شود."),
+     "«🛒 خرید پنل نمایندگی» ← انتخاب پنل و حجم ← کارت به کارت یا کیف پول.\n"
+     "با کیف پول بلافاصله و با کارت بعد از تایید رسید ساخته می‌شود."),
     ("🔑 یوزر و رمز پنلم کجاست؟",
      "«📂 پنل‌های من» ← روی پنل بزن. یوزر، رمز و دکمه ورود آنجاست.\n"
      "از همان‌جا می‌توانی رمز جدید هم بگیری."),
@@ -1856,6 +1868,8 @@ def on_click(c):
         row = one("SELECT panel_id, gb, price FROM plans WHERE id=?", (int(val),))
         if row:
             invoice(cid, uid, *row)
+    elif key == "card":
+        pay_by_card(cid, uid, int(val))
     elif key == "pay":
         pay(cid, uid, int(val))
     elif key == "top":
