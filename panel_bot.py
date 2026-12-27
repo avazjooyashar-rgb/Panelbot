@@ -2104,23 +2104,32 @@ def deposit_rial(text):
     return int((found.group(1) or found.group(2)).replace(",", "").replace("٬", ""))
 
 
+def sms_log(result, rial=None):
+    amount = f"{rial // 10:,} تومان ┃ " if rial else ""
+    set_setting("sms_last", f"{datetime.now():%m-%d %H:%M} ┃ {amount}{result}")
+
+
 def handle_sms(text):
-    if not auto_on():
-        return "off"
     rial = deposit_rial(text)
+    if not auto_on():
+        sms_log("رسید، ولی تایید خودکار خاموش است", rial)
+        return "off"
     if not rial or rial % 10:
+        # متن ذخیره نمی‌شود؛ فقط دلیل رد شدن
+        sms_log(f"رسید ({len(text)} حرف)، ولی مبلغ واریز با علامت + پیدا نشد")
         return "ignored"
     digest = hashlib.sha256(" ".join(text.split()).encode()).hexdigest()
     if not q("INSERT OR IGNORE INTO sms VALUES(?,?)", (digest, int(time.time())))[2]:
+        sms_log("تکراری", rial)
         return "duplicate"
     rows = q("""SELECT id FROM topups WHERE amount=? AND status IN ('waiting','review') AND created>?""",
              (rial // 10, int(time.time()) - MATCH_WINDOW))[0]
-    result = "no match"
-    if len(rows) == 1:
-        review(rows[0][0], True, auto=True)
-        result = f"approved #{rows[0][0]}"
-    set_setting("sms_last", f"{datetime.now():%m-%d %H:%M} ┃ {rial // 10:,} تومان ┃ {result}")
-    return result
+    if len(rows) != 1:
+        sms_log("فاکتوری با این مبلغ پیدا نشد", rial)
+        return "no match"
+    review(rows[0][0], True, auto=True)
+    sms_log(f"✅ تایید شد (#{rows[0][0]})", rial)
+    return f"approved #{rows[0][0]}"
 
 
 class SmsHandler(BaseHTTPRequestHandler):
